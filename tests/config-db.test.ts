@@ -24,7 +24,7 @@ describe("configuration", () => {
     expect(parseConfig(changed).configHash).not.toBe(result.configHash);
   });
   it.each([
-    { jev: { shortlistLimit: 254 } },
+    { fields: { total: { kind: "float" } } },
     { jev: { unknown: true } },
     { paperless: { token: "forbidden-in-yaml" } },
     { llm: { maxJsonRepairRetries: 2 } },
@@ -52,18 +52,29 @@ describe("configuration", () => {
     const legacy = structuredClone(raw);
     legacy.ocr = { enabled: false, notBefore: "2026-11-22" };
     legacy.stagingMode = "dependency_aware";
+    legacy.documentTypes = {};
+    legacy.jev.shortlistLimit = 50;
     legacy.jev.thresholds.consolidation = 0.98;
+    legacy.polling.maxAttempts = 5;
     const result = parseConfig(legacy);
-    expect(result.retired).toEqual(["stagingMode", "ocr", "jev.thresholds.consolidation"]);
+    expect(result.retired).toEqual([
+      "documentTypes",
+      "stagingMode",
+      "ocr",
+      "jev.shortlistLimit",
+      "jev.thresholds.consolidation",
+      "polling.maxAttempts",
+    ]);
     expect(result.configHash).toBe(parseConfig(raw).configHash);
     expect(legacy.ocr).toBeDefined();
     const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");
     writeFileSync(path, JSON.stringify(legacy));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     loadConfig({ PAPERLESS_LLM_CONFIG: path, PAPERLESS_TOKEN: "fixture" });
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("stagingMode, ocr"));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("documentTypes, stagingMode, ocr"));
     warn.mockRestore();
     expect(() => parseConfig({ ...raw, stagingMode: "document" })).toThrow("stagingMode");
+    expect(() => parseConfig({ ...raw, documentTypes: { Invoice: {} } })).toThrow("move the field");
   });
   it("loads secrets only from env and never exposes their values", () => {
     const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");
@@ -80,13 +91,13 @@ describe("configuration", () => {
   });
 });
 describe("database", () => {
-  it("has three tables, durable pragmas, and idempotent migrations", () => {
+  it("has its tables, durable pragmas, and idempotent migrations", () => {
     const path = join(mkdtempSync(join(tmpdir(), "paperless-db-")), "test.db");
     const db = openDb(path);
     expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
     expect(db.pragma("synchronous", { simple: true })).toBe(2);
     expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
-    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toHaveLength(3);
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toHaveLength(5);
     migrate(db);
     expect(db.pragma("user_version", { simple: true })).toBe(3);
     db.close();

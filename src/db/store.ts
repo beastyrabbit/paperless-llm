@@ -6,9 +6,12 @@ export interface Job {
   id: string;
   idempotency_key: string;
   doc_id: number;
-  stage: "metadata" | "links";
-  state: "queued" | "running" | "retry_wait" | "done" | "failed";
+  stage: "metadata" | "ocr" | "links";
+  /** retry_wait continues by itself, waiting needs a decision by a person. */
+  state: "queued" | "running" | "retry_wait" | "waiting" | "done" | "failed";
   attempts: number;
+  /** Attempts with an unusable answer. Outages do not count. */
+  failures: number;
   lease_owner: string | null;
   lease_expires_at: string | null;
   next_attempt_at: string | null;

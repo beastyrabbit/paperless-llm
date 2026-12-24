@@ -9,9 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `ocr-plugin/`: a Paperless parser plugin for Mistral OCR with a Tesseract fallback.
+- `ocr-plugin/`: a Paperless parser plugin for Mistral OCR. It is the only text
+  recognition. A document Mistral cannot read waits and is tried again every hour.
+- All custom fields in Paperless are filled without configuration. `fields` holds
+  optional descriptions, restrictions and exceptions.
+- A second check by the language model where no document type or sender fits. It
+  proposes new entries only after that.
+- `owner.names`, so that the recipient is never taken for the sender.
+- Processing of old documents in batches, and an overview of the whole archive.
 - Document date and storage path, and the custom field kinds `longtext` and `url`.
-- Optional custom fields and fields of document types that are recognised late.
 - German and English month names and two-digit years in dates.
 - A separate weekly job that fills document-link fields, and the `links` command.
 
@@ -20,10 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Mistral OCR, its page budget and the `reconcile` command. The plugin in
   `ocr-plugin/` replaces them.
 - Catalog consolidation, its page, aliases and the `consolidate` and `undo` commands.
-- `stagingMode: document` and the duplicate `/actions/*` routes.
+- `stagingMode: document`, `documentTypes`, `jev.shortlistLimit`,
+  `polling.maxAttempts` and the duplicate `/actions/*` routes.
 
 ### Changed
 
+- The interface is new and German: `/`, `/pruefen`, `/verlauf`, `/einstellungen`.
+- Jev decides among all existing entries at once. The language model reads the open
+  fields afterwards, with the settled type and sender as context.
+- Outages of a service never fail a document. It waits until the service is back.
 - 1.0.0 configuration keys for removed features are ignored with a warning for
   one release. See the upgrade notes in `docs/user/operation.md`.
 - A document type already set in Paperless is used instead of being classified again.

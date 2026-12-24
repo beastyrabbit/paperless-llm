@@ -111,9 +111,8 @@ describe("link run", () => {
     expect(fixture.docs.get(2)?.tags).toEqual([99]);
     expect(fixture.providerCalls("jev.test")).toHaveLength(0);
     expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
-    const html = await (await createApp(fixture.ctx).request("/")).text();
-    expect(html).toContain("related: add link");
-    expect(html).toContain("not the same known correspondent");
+    const html = await (await createApp(fixture.ctx).request("/pruefen")).text();
+    expect(html).toContain("Gehören diese beiden Dokumente zusammen?");
     await approveReview(fixture.ctx, 3);
     expect(links(3)).toEqual([1]);
     expect(fixture.docs.get(3)?.tags).toEqual([99]);
@@ -144,7 +143,7 @@ describe("link run", () => {
   });
   it("does not lose a field when metadata and links are written at the same time", async () => {
     setup();
-    const type = { field: "document_type", value: 2, passed: true, confidence: 1 };
+    const type = { field: "document_type", value: 2, passed: true };
     const total = {
       field: "custom:total",
       value: "5.00",
@@ -209,17 +208,18 @@ describe("link schedule", () => {
     if (!failed) throw new Error("fixture");
     expect(failed.last_error).toBe("Custom field not found: related");
     const app = createApp(fixture.ctx);
-    expect(await (await app.request("/activity")).text()).toContain("Document links");
-    await app.request(`/activity/runs/${failed.id}/retry`, {
+    expect(await (await app.request("/verlauf")).text()).toContain(
+      "Custom field not found: related",
+    );
+    await app.request("/verknuepfung/lauf", {
       method: "POST",
       headers: { Origin: "http://localhost" },
     });
     await new Worker(fixture.ctx).tick();
-    expect(getJob(fixture.db, failed.id)?.state).toBe("queued");
+    expect(runs().map(({ state }) => state)).toEqual(["failed", "queued"]);
     fixture.catalog.custom_fields.push({ id: 200, name: "related", data_type: "documentlink" });
     await job.tick();
-    expect(getJob(fixture.db, failed.id)?.state).toBe("done");
-    expect(await (await app.request("/activity")).text()).toContain("1 linked, 1 for review");
+    expect(runs().map(({ state }) => state)).toEqual(["failed", "done"]);
   });
   it("marks an interrupted run as failed and refuses a second active one", async () => {
     setup();

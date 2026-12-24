@@ -1,29 +1,44 @@
 # Development
 
 `src/config` validates strict YAML and computes a canonical SHA-256 config hash.
-`src/db` owns the jobs, proposals and changes tables and numbered transactional SQL migrations.
+`src/db` owns the journal tables (jobs, proposals, changes), a local list of all
+documents for the pages, and numbered transactional SQL migrations.
 SQLite uses WAL, FULL synchronous writes, and foreign-key enforcement.
 
 `src/paperless` implements the 3.5.1 document API, delta tag mutations, catalogs,
-and task polling. `src/providers` has isolated Jev and OpenAI-compatible clients. Provider errors never include
-response bodies, which can contain document text.
+reprocessing and task polling. `src/providers` has isolated Jev and OpenAI-compatible
+clients. The language model answers through `response_format: json_schema` with
+`strict: true`; it gets no tools. Provider errors never include response bodies,
+which can contain document text.
 
-`src/pipeline` separates closed-set classification, open-field extraction,
-the linear validation gate, write application, and worker leases. The worker
-persists proposals before remote changes and reads them back for verification.
-Polling uses transactional claims, lease heartbeats, and bounded backoff.
+`src/pipeline` holds the metadata steps, driven by `metadata.ts`:
+
+| File | Step |
+| --- | --- |
+| `decide.ts` | Jev chooses among everything that exists in Paperless |
+| `resolve.ts` | The language model checks types and senders again where nothing fits |
+| `extract.ts`, `fields.ts` | The language model reads the remaining fields |
+| `gate.ts` | Quote, value type and a Jev cross-check decide between writing and asking |
+| `apply.ts` | Writes with read-back, and all review decisions |
+| `ocrQueue.ts`, `ocrState.ts` | Documents the plugin has marked as unread |
+| `archive.ts` | Where each document stands, and batches of old documents |
+| `worker.ts` | Transactional claims, lease heartbeats and backoff |
+
+The markers in `ocrState.ts` are a contract with `ocr-plugin/src/paperless_ocr_mistral/state.py`.
+Change both together.
 
 `src/links` matches reference numbers and runs the document-link job on its own
 timer. Its journal rows use the field name `link:<field>:<target id>`. All document
 writes go through `PaperlessClient.exclusive`, because custom fields are replaced as
 a whole list.
 
-`src/web/views` contains server-rendered Hono JSX views with ordinary POST forms
-and htmx partial swaps (`HX-Request`, out-of-band updates, and in-place error
-alerts). Every non-`/health` request checks `Host` against `server.allowedHosts`
-(loopback-only when empty), and POST mutations require matching Origin or
-Referer. No secret values appear in the configuration view. The view layer has no
-provider or database side effects.
+`src/web` renders Hono JSX on the server. Forms are ordinary POSTs that redirect;
+only the overview refreshes itself with htmx. `text.ts` holds the German wording,
+`model.ts` collects the data for a page, `guard.ts` checks requests: every
+non-`/health` request needs an allowed `Host` (loopback only when
+`server.allowedHosts` is empty), and every POST a matching Origin or Referer. No
+secret values appear in the settings page. Views have no provider or database side
+effects.
 
 ## Checks
 

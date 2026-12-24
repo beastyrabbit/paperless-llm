@@ -1,16 +1,15 @@
 # paperless-ocr-mistral
 
 A parser plugin for [Paperless-ngx](https://github.com/paperless-ngx/paperless-ngx)
-that reads scans with [Mistral OCR](https://docs.mistral.ai/studio/document-processing/basic_ocr).
-Tesseract takes over when Mistral gives no usable result.
+that reads every document with [Mistral OCR](https://docs.mistral.ai/studio/document-processing/basic_ocr).
+It always uses the current model, `mistral-ocr-latest`. There is no fallback to
+Tesseract: a document that Mistral cannot read right now waits.
 
 Tested against Paperless-ngx 3.6.3. The parser plugin interface exists since 3.1.
 
 ## What it does
 
-- PDFs that already contain text stay local. Scans and images go to Mistral.
-  With `PAPERLESS_OCR_MODE` set to `force` or `redo`, every PDF goes to Mistral.
-  With `off`, the plugin steps aside.
+- All PDFs and images go to Mistral, including PDFs that already contain text.
 - Pages are straightened first if `PAPERLESS_OCR_DESKEW` or
   `PAPERLESS_OCR_ROTATE_PAGES` is on. If a document has more
   pages than `PAPERLESS_OCR_PAGES` allows, only images of the allowed pages are sent.
@@ -20,8 +19,7 @@ Tested against Paperless-ngx 3.6.3. The parser plugin interface exists since 3.1
 
 Supported files: PDF, PNG, JPEG, TIFF, BMP, GIF, WebP and HEIC.
 
-**Scans leave your server.** The plugin declares itself as a remote service, so
-Paperless skips it wherever remote processing is not wanted.
+**Documents leave your server.** They are sent to Mistral.
 
 ## Install
 
@@ -36,58 +34,71 @@ The build fails if the plugin cannot be loaded by that Paperless version. After
 the start, the log shows `Loaded third-party parser 'Mistral OCR'` as soon as the
 first document is processed.
 
+Two Paperless settings decide whether Tesseract can ever run:
+
+- `PAPERLESS_OCR_MODE=off` is set in the image. It keeps Paperless' own engine
+  switched off even if the plugin could not be loaded. Do not override it, neither in
+  the environment nor in the Paperless interface.
+- `PAPERLESS_REMOTE_OCR_MODE` must stay `always`, its default. With any other value
+  Paperless passes over this plugin.
+
 ## Settings
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PAPERLESS_MISTRAL_API_KEY` | none | Without a key the plugin steps aside. |
-| `PAPERLESS_MISTRAL_FALLBACK` | `tesseract` | `abort` makes processing fail instead. |
-| `PAPERLESS_MISTRAL_PAGES_PER_DAY` | `100` | Pages per UTC day. `0` sends nothing. |
+| `PAPERLESS_MISTRAL_API_KEY` | none | Documents wait until a key is set. |
+| `PAPERLESS_MISTRAL_PAGES_PER_DAY` | `500` | Pages per UTC day. `0` sends nothing. |
 | `PAPERLESS_MISTRAL_TIMEOUT` | `300` | Seconds a single network operation may take. |
-| `PAPERLESS_MISTRAL_MODEL` | `mistral-ocr-latest` | Text positions need OCR 4 or newer. |
 | `PAPERLESS_MISTRAL_ENDPOINT` | `https://api.mistral.ai` | For a self-hosted service. |
 | `PAPERLESS_MISTRAL_LEDGER` | `mistral-ocr.sqlite3` in `PAPERLESS_DATA_DIR` | Page ledger. |
 
-An unusable value disables the plugin and is reported in the log.
+With an unusable value nothing is sent and documents wait. The log names the setting.
 
-## When Mistral fails
+## Documents without text
 
-Tesseract is used if Mistral cannot be reached, rejects the request, times out,
-leaves out a page, finds no text, or if the document does not fit into the page
-budget. If Tesseract finds no text either, processing fails visibly. When you
-reprocess a document, its existing text then stays as it is.
+Paperless does not retry a failed import. The plugin therefore lets a new document in
+and stores one of these lines as its text:
 
-Only requests that certainly were not processed are repeated: failed connections
-and HTTP 429, up to three times. A timeout or a server error is not repeated,
-because the pages may already be charged. Those pages count towards the budget.
+| Text | Meaning |
+| --- | --- |
+| `[OCR pending: reason]` | Mistral is unreachable, the page budget is used up, or a setting is missing. |
+| `[OCR blocked: reason]` | Another attempt is pointless until someone has a look. |
+| `[OCR blank]` | Mistral has read the document and found no text. |
 
-If only the archive file cannot be built, Mistral's text is kept and Tesseract
-builds the archive.
+[paperless-llm](../README.md) finds these documents and asks Paperless every hour to
+read them again. Without it, use "Reprocess" in Paperless.
 
-## Which documents did not use Mistral?
+Text that is already there is never replaced by such a line. If reprocessing an old
+document fails, Paperless reports the error and keeps the old text.
+
+Only requests that certainly were not processed are repeated right away: failed
+connections and HTTP 429, up to three times. After a timeout or a server error the
+pages may already be charged. They count towards the budget, and the next attempts
+wait 1, 6, 24 and 24 hours. After five such attempts the document is blocked. To
+allow it again, use the checksum from its text:
 
 ```sh
-docker exec <container> paperless-ocr-mistral
+docker exec <container> paperless-ocr-mistral allow <checksum>
 ```
 
-This prints the pages counted today and the original's checksum for every document
-whose latest run fell back. The ledger holds checksums, page counts and reasons. It
+Without arguments the command prints the pages counted today and all documents whose
+latest attempt gave no text. The ledger holds checksums, page counts and reasons. It
 holds no names, no contents and no keys.
 
-To read those documents with Mistral later, use "Reprocess" in Paperless. That
-replaces the text and the archive file.
+If only the archive file cannot be built, Mistral's text is kept and the document has
+no archive file.
 
-## Choosing single documents
+## Reading old documents with Mistral
 
-Paperless 3.6.3 offers "remote OCR only for selected documents" in its interface
-only with its built-in Azure engine. With `PAPERLESS_REMOTE_OCR_MODE=workflow_only`
-you can still request it per document through the API: `remote_ocr: true` when
-reprocessing.
+Use "Reprocess" in Paperless. That replaces the text and the archive file.
 
 ## Development
 
 Run these in `ocr-plugin/`. `./run-tests.sh` builds the image and runs the tests in it without network access.
 No test calls Mistral. Lint with `uvx ruff check . && uvx ruff format --check .`.
+
+OCRmyPDF needs an engine to measure how pages lie. That is the only use of the
+Tesseract program: it reports an angle and never recognises text.
 
 ## License
 

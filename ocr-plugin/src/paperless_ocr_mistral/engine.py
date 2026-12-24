@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ocrmypdf import BoundingBox, OcrClass, OcrElement, hookimpl
+from ocrmypdf.builtin_plugins.tesseract_ocr import TesseractOcrEngine
 from ocrmypdf.pluginspec import OcrEngine, OrientationConfidence
 from PIL import Image
 
@@ -92,7 +93,12 @@ class MistralEngine(OcrEngine):
 
     @staticmethod
     def get_orientation(input_file: Path, options: OcrOptions) -> OrientationConfidence:
-        return OrientationConfidence(angle=0, confidence=0.0)
+        # Measures how a page lies. This is the only use of Tesseract, and it reads no text.
+        return TesseractOcrEngine.get_orientation(input_file, options)
+
+    @staticmethod
+    def get_deskew(input_file: Path, options: OcrOptions) -> float:
+        return TesseractOcrEngine.get_deskew(input_file, options)
 
     @staticmethod
     def supports_generate_ocr() -> bool:

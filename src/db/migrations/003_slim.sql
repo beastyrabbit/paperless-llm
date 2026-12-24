@@ -13,14 +13,15 @@ ALTER TABLE proposals DROP COLUMN proposal_kind;
 DROP TABLE sources;
 DROP TABLE aliases;
 DROP TABLE runtime_state;
--- Rebuilt because SQLite cannot change a CHECK constraint. 'links' is the document-link job.
+-- Rebuilt because SQLite cannot change a CHECK constraint. 'ocr' waits for
+-- text from Mistral, 'links' is the document-link job.
 ALTER TABLE jobs RENAME TO jobs_v2;
 CREATE TABLE jobs (
   id TEXT PRIMARY KEY,
   idempotency_key TEXT NOT NULL UNIQUE,
   doc_id INTEGER NOT NULL,
-  stage TEXT NOT NULL CHECK (stage IN ('metadata','links')),
-  state TEXT NOT NULL CHECK (state IN ('queued','running','retry_wait','done','failed')),
+  stage TEXT NOT NULL CHECK (stage IN ('metadata','ocr','links')),
+  state TEXT NOT NULL CHECK (state IN ('queued','running','retry_wait','waiting','done','failed')),
   attempts INTEGER NOT NULL DEFAULT 0,
   lease_owner TEXT,
   lease_expires_at TEXT,
@@ -30,10 +31,24 @@ CREATE TABLE jobs (
   config_hash TEXT NOT NULL,
   last_error TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  failures INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO jobs SELECT id,idempotency_key,doc_id,stage,state,attempts,lease_owner,
   lease_expires_at,next_attempt_at,response_json,usage_json,config_hash,last_error,
-  created_at,updated_at FROM jobs_v2 WHERE stage='metadata' AND state<>'uncertain';
+  created_at,updated_at,0 FROM jobs_v2 WHERE stage='metadata' AND state<>'uncertain';
 DROP TABLE jobs_v2;
 CREATE INDEX jobs_ready ON jobs(state, next_attempt_at, lease_expires_at);
+-- What the archive looks like, so that pages work while Paperless is unreachable.
+CREATE TABLE documents (
+  id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  added TEXT NOT NULL,
+  document_type TEXT,
+  correspondent TEXT
+);
+CREATE TABLE service_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE INDEX jobs_document ON jobs(doc_id, stage);

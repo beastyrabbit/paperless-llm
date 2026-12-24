@@ -1,28 +1,16 @@
 import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
-import type { Catalog, PaperlessDocument } from "../paperless/client.js";
-import { HttpError, id, json, NetworkError, now, parseJson, sha256 } from "../util.js";
-import { applyCandidates, serviceTags } from "./apply.js";
-import type { Candidate, Context } from "./context.js";
-import { gate } from "./gate.js";
-import {
-  type Classification,
-  classify,
-  classifyTypeFields,
-  templateTitle,
-} from "./layer2Classify.js";
-import { type ExtractedField, extract } from "./layer3Extract.js";
+import type { PaperlessDocument } from "../paperless/client.js";
+import { HttpError, id, NetworkError, now } from "../util.js";
+import { continueWaiting, serviceTags } from "./apply.js";
+import { BACKFILL, backfillMayRun, syncArchive } from "./archive.js";
+import type { Context } from "./context.js";
+import { metadata, UnreadableText } from "./metadata.js";
+import { tendOcrQueue, waitingForText } from "./ocrQueue.js";
+import { ocrState } from "./ocrState.js";
 
-interface Extraction {
-  classification?: Classification;
-  extracted?: ExtractedField[];
-  checked?: Candidate[];
-}
-interface MetadataProgress extends Extraction {
-  contentHash?: string;
-  /** Second and last pass for a document type that only extraction could resolve. */
-  late?: Extraction;
-  candidates?: Candidate[];
-}
+const MAX_WAIT_MS = 3_600_000;
+/** Unusable answers before a document fails. Unreachable providers do not count. */
+const MAX_FAILURES = 3;
 
 export function recoverLeases(ctx: Context) {
   ctx.db
@@ -31,12 +19,14 @@ export function recoverLeases(ctx: Context) {
     )
     .run(now(), now());
 }
+/** Takes the oldest job. Old documents come last, and only while few of them wait for a person. */
 export function claim(ctx: Context, owner: string): Job | undefined {
   return ctx.db
     .transaction(() => {
+      const old = `idempotency_key LIKE '${BACKFILL}%'`;
       const job = ctx.db
         .prepare(
-          "SELECT * FROM jobs WHERE stage='metadata' AND state IN ('queued','retry_wait') AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY created_at LIMIT 1",
+          `SELECT * FROM jobs WHERE stage='metadata' AND state IN ('queued','retry_wait') AND (next_attempt_at IS NULL OR next_attempt_at<=?) ${backfillMayRun(ctx) ? "" : `AND NOT ${old}`} ORDER BY ${old},created_at LIMIT 1`,
         )
         .get(now()) as Job | undefined;
       if (!job) return;
@@ -52,108 +42,23 @@ export function claim(ctx: Context, owner: string): Job | undefined {
     .immediate();
 }
 export function retryJob(ctx: Context, jobId: string) {
-  if (getJob(ctx.db, jobId)?.state !== "failed") throw new Error("Job is not retryable");
+  const job = getJob(ctx.db, jobId);
+  if (!job || !["failed", "retry_wait"].includes(job.state))
+    throw new Error("Job is not retryable");
   updateJob(ctx.db, jobId, {
     state: "queued",
+    attempts: 0,
+    failures: 0,
     lease_owner: null,
     lease_expires_at: null,
     next_attempt_at: null,
     last_error: null,
   });
 }
-async function extractFields(
-  ctx: Context,
-  doc: PaperlessDocument,
-  catalog: Catalog,
-  layer2: Classification,
-  progress: Extraction,
-  save: () => void,
-): Promise<Candidate[]> {
-  const extracted = progress.extracted ?? (await extract(ctx, doc, layer2, catalog));
-  progress.extracted = extracted;
-  save();
-  const checked = progress.checked ?? [];
-  for (const field of extracted.slice(checked.length)) {
-    checked.push(
-      ...(await gate(
-        ctx,
-        doc.content,
-        [field],
-        layer2.fields,
-        catalog,
-        layer2.definitions,
-        doc.added,
-      )),
-    );
-    progress.checked = checked;
-    save();
-  }
-  const fields = layer2.fields
-    .filter((field) => !checked.some((entry) => entry.field === field.field))
-    .concat(checked);
-  for (const { name, required } of layer2.definitions)
-    if (required && !fields.some((entry) => entry.field === `custom:${name}`))
-      fields.push({
-        field: `custom:${name}`,
-        value: null,
-        passed: false,
-        confidence: 0,
-        checks: {
-          reason: "Required field missing",
-          typeValid: false,
-          customFieldId: catalog.custom_fields.find((entity) => entity.name === name)?.id,
-        },
-      });
-  return fields;
-}
-export async function metadata(ctx: Context, job: Job) {
-  const account = (provider: string) => (usage: unknown) => {
-    const history = parseJson<unknown[]>(getJob(ctx.db, job.id)?.usage_json ?? null, []);
-    updateJob(ctx.db, job.id, { usage_json: json([...history, { provider, usage }]) });
-  };
-  ctx = {
-    ...ctx,
-    jev: ctx.jev.withAccounting(account("jev")),
-    llm: ctx.llm.withAccounting(account("llm")),
-  };
-  const saved = parseJson<MetadataProgress>(getJob(ctx.db, job.id)?.response_json ?? null, {});
-  const save = () => updateJob(ctx.db, job.id, { response_json: json(saved) });
-  const doc = await ctx.paperless.getDocument(job.doc_id);
-  const contentHash = sha256(doc.content);
-  if (saved.contentHash && saved.contentHash !== contentHash)
-    throw new Error("Document content changed; request a fresh metadata job");
-  let fields = saved.candidates;
-  if (!fields) {
-    saved.contentHash = contentHash;
-    const catalog = await ctx.paperless.catalog();
-    const layer2 = saved.classification ?? (await classify(ctx, doc, catalog));
-    saved.classification = layer2;
-    save();
-    fields = await extractFields(ctx, doc, catalog, layer2, saved, save);
-    const type = fields.find((field) => field.field === "document_type" && field.passed);
-    const typeName = catalog.document_types.find((entity) => entity.id === type?.value)?.name;
-    if (typeName && typeName !== layer2.documentTypeName && ctx.config.documentTypes[typeName]) {
-      const late = saved.late ?? {};
-      saved.late = late;
-      late.classification ??= await classifyTypeFields(ctx, doc, catalog, typeName);
-      save();
-      fields = fields.concat(
-        await extractFields(ctx, doc, catalog, late.classification, late, save),
-      );
-    }
-    const title = templateTitle(ctx, fields, doc, typeName);
-    if (title) fields.push(title);
-    saved.candidates = fields;
-    save();
-  }
-  await applyCandidates(ctx, job.doc_id, fields);
-  updateJob(ctx.db, job.id, {
-    state: "done",
-    lease_owner: null,
-    lease_expires_at: null,
-    last_error: null,
-  });
-}
+const isOutage = (error: unknown) =>
+  error instanceof NetworkError ||
+  (error instanceof HttpError && (error.transient || error.account));
+
 export class Worker {
   readonly owner = id();
   private stopped = false;
@@ -166,106 +71,111 @@ export class Worker {
     if (competing.length)
       console.warn(`Competing Paperless native matchers enabled on ${competing.length} entities`);
   }
+  private request(doc: PaperlessDocument) {
+    const active = this.ctx.db
+      .prepare(
+        "SELECT * FROM jobs WHERE doc_id=? AND stage='metadata' AND state IN ('queued','running','retry_wait','waiting')",
+      )
+      .get(doc.id) as Job | undefined;
+    if (active && active.state !== "waiting") return;
+    // Tagging a waiting document again asks for a fresh start.
+    if (active)
+      updateJob(this.ctx.db, active.id, {
+        state: "failed",
+        last_error: "Replaced by a new request",
+      });
+    enqueue(this.ctx.db, doc.id, "metadata", `metadata:${doc.id}:${id()}`, this.ctx.configHash);
+  }
   async discover() {
+    await syncArchive(this.ctx);
     const tags = await this.ctx.paperless.listEntities("tag");
-    const request = tags.find((tag) => tag.name === this.ctx.config.tags.requested);
-    if (!request) return;
-    for (const doc of await this.ctx.paperless.listDocuments({ tags__id__all: request.id })) {
-      enqueue(
-        this.ctx.db,
-        doc.id,
-        "metadata",
-        "metadata:" +
-          doc.id +
-          ":" +
-          sha256(doc.content) +
-          ":" +
-          this.ctx.configHash +
-          ":" +
-          (doc.modified ?? doc.added),
-        this.ctx.configHash,
-      );
+    const tag = tags.find(({ name }) => name === this.ctx.config.tags.requested);
+    const requested = tag ? await this.ctx.paperless.listDocuments({ tags__id__all: tag.id }) : [];
+    const hasText = (doc: PaperlessDocument) => ocrState(doc.content).state === "ready";
+    for (const doc of requested) if (hasText(doc)) this.request(doc);
+    await tendOcrQueue(this.ctx, [
+      ...(await waitingForText(this.ctx)),
+      ...requested.filter((doc) => !hasText(doc)),
+    ]);
+    await this.resumeWaiting();
+  }
+  /** Notices decisions that were made in Paperless instead of the review. */
+  private async resumeWaiting() {
+    const waiting = this.ctx.db
+      .prepare("SELECT doc_id FROM jobs WHERE stage='metadata' AND state='waiting' LIMIT 500")
+      .all() as { doc_id: number }[];
+    const documents = await this.ctx.paperless.listByIds(waiting.map(({ doc_id }) => doc_id));
+    for (const doc of documents) continueWaiting(this.ctx, doc);
+  }
+  private extendLease(job: Job) {
+    const { leaseDurationMs } = this.ctx.config.polling;
+    const extend = this.ctx.db.prepare(
+      "UPDATE jobs SET lease_expires_at=? WHERE id=? AND state='running' AND lease_owner=?",
+    );
+    return setInterval(
+      () => extend.run(new Date(Date.now() + leaseDurationMs).toISOString(), job.id, this.owner),
+      Math.max(250, leaseDurationMs / 3),
+    );
+  }
+  private async recover(job: Job, error: unknown) {
+    const outage = isOutage(error);
+    const failures = job.failures + (outage ? 0 : 1);
+    const retry = outage || (failures < MAX_FAILURES && !(error instanceof UnreadableText));
+    const wait = Math.min(MAX_WAIT_MS, 1000 * 2 ** Math.min(job.attempts, 12));
+    updateJob(this.ctx.db, job.id, {
+      state: retry ? "retry_wait" : "failed",
+      failures,
+      lease_owner: null,
+      lease_expires_at: null,
+      next_attempt_at: retry ? new Date(Date.now() + wait).toISOString() : null,
+      last_error: error instanceof Error ? error.message.slice(0, 300) : "Processing failed",
+    });
+    if (!retry) await serviceTags(this.ctx, job.doc_id, "failed");
+  }
+  private async process(job: Job) {
+    const heartbeat = this.extendLease(job);
+    try {
+      await metadata(this.ctx, job);
+    } catch (error) {
+      await this.recover(job, error);
+    } finally {
+      clearInterval(heartbeat);
     }
   }
   async tick() {
     recoverLeases(this.ctx);
-    // Supersede future retries as well as runnable jobs, without changing request tags.
-    this.ctx.db
-      .prepare(
-        "UPDATE jobs SET state='failed',last_error='Superseded by newer configuration',lease_owner=NULL,lease_expires_at=NULL,updated_at=? WHERE stage='metadata' AND config_hash!=? AND state IN ('queued','retry_wait')",
-      )
-      .run(now(), this.ctx.configHash);
     await this.discover();
     for (let count = 0; count < this.ctx.config.polling.batchSize && !this.stopped; count++) {
       const job = claim(this.ctx, this.owner);
       if (!job) break;
-      // Extend the lease while an awaited provider request or Paperless task is outstanding.
-      const heartbeat = setInterval(
-        () =>
-          this.ctx.db
-            .prepare(
-              "UPDATE jobs SET lease_expires_at=? WHERE id=? AND state='running' AND lease_owner=?",
-            )
-            .run(
-              new Date(Date.now() + this.ctx.config.polling.leaseDurationMs).toISOString(),
-              job.id,
-              this.owner,
-            ),
-        Math.max(250, this.ctx.config.polling.leaseDurationMs / 3),
-      );
-      try {
-        if (job.config_hash !== this.ctx.configHash) {
-          updateJob(this.ctx.db, job.id, {
-            state: "failed",
-            last_error: "Superseded by newer configuration",
-            lease_owner: null,
-            lease_expires_at: null,
-          });
-          continue;
-        }
-        await metadata(this.ctx, job);
-      } catch (error) {
-        const retry =
-          job.attempts < this.ctx.config.polling.maxAttempts &&
-          (error instanceof NetworkError || (error instanceof HttpError && error.transient));
-        updateJob(this.ctx.db, job.id, {
-          state: retry ? "retry_wait" : "failed",
-          lease_owner: null,
-          lease_expires_at: null,
-          next_attempt_at: new Date(
-            Date.now() + Math.min(3_600_000, 1000 * 2 ** job.attempts),
-          ).toISOString(),
-          last_error:
-            error instanceof HttpError
-              ? error.message
-              : "Processing failed; inspect state before retry",
-        });
-        if (!retry) await serviceTags(this.ctx, job.doc_id, "failed");
-      } finally {
-        clearInterval(heartbeat);
-      }
+      await this.process(job);
     }
   }
   start() {
-    this.running = (async () => {
-      await this.initialize();
-      while (!this.stopped) {
-        try {
-          await this.tick();
-        } catch {
-          console.error("Polling failed; will retry");
-        }
-        if (!this.stopped)
-          await new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, this.ctx.config.polling.intervalMs);
-            this.wake = () => {
-              clearTimeout(timer);
-              resolve();
-            };
-          });
-      }
-    })();
+    this.running = this.loop();
     return this.running;
+  }
+  private async loop() {
+    let initialized = false;
+    while (!this.stopped) {
+      try {
+        if (!initialized) await this.initialize();
+        initialized = true;
+        await this.tick();
+      } catch {
+        console.error("Polling failed; will retry");
+      }
+      if (!this.stopped) await this.pause();
+    }
+  }
+  private pause() {
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, this.ctx.config.polling.intervalMs);
+      this.wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
   }
   async stop() {
     this.stopped = true;

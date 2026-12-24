@@ -16,7 +16,6 @@ from django.conf import settings
 from documents.parsers import ParseError, make_thumbnail_from_pdf
 from documents.utils import compute_checksum
 from paperless.config import OCR_RESERVED_USER_ARGS, OcrConfig
-from paperless.models import ModeChoices
 from paperless.parsers.utils import (
     extract_pdf_metadata,
     get_page_count_for_pdf,
@@ -28,7 +27,8 @@ from paperless_ocr_mistral.client import OcrFailed, Page
 from paperless_ocr_mistral.config import Config, ConfigError, load
 from paperless_ocr_mistral.engine import results_for
 from paperless_ocr_mistral.images import image_to_pdf
-from paperless_ocr_mistral.ledger import BudgetExhausted, Ledger
+from paperless_ocr_mistral.ledger import BudgetExhausted, GivenUp, Ledger, TooSoon
+from paperless_ocr_mistral.state import BLANK, BLOCKED, PENDING, is_marker, marker
 from paperless_ocr_mistral.text import document_text
 
 if TYPE_CHECKING:
@@ -50,8 +50,18 @@ MIME_TYPES = {
     "image/webp": ".webp",
     "image/heic": ".heic",
 }
-#: Tesseract scores 10, the built-in remote parser 20.
+#: Above every parser that Paperless ships.
 SCORE = 30
+
+
+def _may_replace_text(path: Path) -> bool:
+    """True for a new document, and for a stored one that is still waiting for its text."""
+    if not path.resolve().is_relative_to(Path(settings.ORIGINALS_DIR).resolve()):
+        return True
+    from documents.models import Document
+
+    stored = Document.objects.filter(checksum=compute_checksum(path)).values_list("content")
+    return bool(stored) and all(is_marker(content) for (content,) in stored)
 
 
 class MistralDocumentParser:
@@ -68,14 +78,9 @@ class MistralDocumentParser:
 
     @classmethod
     def score(cls, mime_type: str, filename: str, path: Path | None = None) -> int | None:
-        try:
-            config = load()
-        except ConfigError as error:
-            logger.error("Mistral OCR is disabled: %s", error)
-            return None
-        if config is None or mime_type not in MIME_TYPES or OcrConfig().mode == ModeChoices.OFF:
-            return None
-        return SCORE
+        # Claimed even if Mistral cannot be used right now. If this parser stepped aside,
+        # Paperless would read the document with Tesseract.
+        return SCORE if mime_type in MIME_TYPES else None
 
     @property
     def can_produce_archive(self) -> bool:
@@ -89,7 +94,6 @@ class MistralDocumentParser:
         settings.SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
         self._dir = Path(tempfile.mkdtemp(prefix="paperless-mistral-", dir=settings.SCRATCH_DIR))
         self._text = ""
-        self._date: datetime.datetime | None = None
         self._archive: Path | None = None
 
     def __enter__(self) -> Self:
@@ -108,44 +112,34 @@ class MistralDocumentParser:
 
     def parse(self, document_path: Path, mime_type: str, *, produce_archive: bool = True) -> None:
         path = Path(document_path)
-        try:
-            config = load()
-        except ConfigError as error:
-            raise ParseError(str(error)) from error
-        if config is None:
-            raise ParseError("PAPERLESS_MISTRAL_API_KEY is not set")
         ocr = OcrConfig()
-        if mime_type == PDF and ocr.mode == ModeChoices.AUTO:
-            text, born_digital = pdf_born_digital_text(path, log=logger)
-            if born_digital:
-                logger.debug("The PDF contains text, so nothing is sent to Mistral")
-                if produce_archive:
-                    self._tesseract(path, mime_type, produce_archive=True)
-                self._text = text or ""
-                return
-
-        ledger = Ledger(config.ledger)
-        checksum = compute_checksum(path)
         try:
-            source, pages = self._recognise(path, mime_type, config, ocr, ledger, checksum)
+            source, pages = self._recognise(path, mime_type, load(), ocr)
+        except ConfigError as error:
+            self._postpone(path, PENDING, str(error))
+            return
         except OcrFailed as error:
-            self._fall_back(path, mime_type, produce_archive, config, error.reason)
+            self._postpone(path, BLOCKED if error.final else PENDING, error.reason)
             return
         self._text = document_text(pages)
+        if not self._text:
+            if not _may_replace_text(path):
+                raise ParseError("Mistral found no text. The existing text stays")
+            self._text = marker(BLANK)
         if produce_archive:
             self._build_archive(path, mime_type, source, pages, ocr)
 
+    def _postpone(self, path: Path, state: str, reason: str) -> None:
+        """Let a new document in without text. Never replace text that is already there."""
+        logger.warning("Mistral OCR is %s: %s", state, reason)
+        if not _may_replace_text(path):
+            raise ParseError(f"Mistral OCR is {state}: {reason}")
+        self._text = marker(state, reason)
+
     def _recognise(
-        self,
-        path: Path,
-        mime_type: str,
-        config: Config,
-        ocr: OcrConfig,
-        ledger: Ledger,
-        checksum: str,
+        self, path: Path, mime_type: str, config: Config, ocr: OcrConfig
     ) -> tuple[Path, list[Page]]:
-        """Return the PDF that was sent and its pages. Raise OcrFailed otherwise."""
-        fallback = config.fallback
+        """Return the PDF that belongs to the pages, and the pages. Raise OcrFailed otherwise."""
         try:
             source, count = self._prepare(path, mime_type, ocr)
             sent = source
@@ -154,25 +148,33 @@ class MistralDocumentParser:
                 sent = self._first_pages(source, count)
         except Exception as error:
             logger.warning("Could not prepare the file for Mistral (%s)", type(error).__name__)
-            raise OcrFailed("the file could not be prepared", billable=False) from error
-        try:
-            run = ledger.reserve(checksum, count, config.pages_per_day)
-        except BudgetExhausted as error:
-            reason = f"the daily page budget is exhausted ({error})"
-            ledger.note(checksum, fallback, reason)
-            raise OcrFailed(reason, billable=False) from error
-        except (sqlite3.Error, OSError) as error:
-            # Without the ledger the budget cannot be enforced, so nothing is sent.
-            logger.error("The page ledger %s is not usable: %s", config.ledger, error)
-            raise OcrFailed("the page ledger is not usable", billable=False) from error
+            raise OcrFailed("the file could not be prepared", final=True) from error
+        ledger = Ledger(config.ledger)
+        run = self._reserve(ledger, compute_checksum(path), count, config)
         try:
             pages = client.recognise(sent.read_bytes(), count, config)
         except OcrFailed as error:
-            self._finish(ledger, run, fallback, error.reason, free=not error.billable)
+            outcome = "uncertain" if error.billable else "failed"
+            self._finish(ledger, run, outcome, error.reason, free=not error.billable)
             raise
-        self._finish(ledger, run, "mistral")
+        self._finish(ledger, run, "done")
         logger.info("Mistral recognised %d pages", len(pages))
         return source, pages
+
+    @staticmethod
+    def _reserve(ledger: Ledger, checksum: str, count: int, config: Config) -> int:
+        try:
+            return ledger.reserve(checksum, count, config.pages_per_day)
+        except BudgetExhausted as error:
+            raise OcrFailed(f"the daily page budget is used up ({error})") from error
+        except TooSoon as error:
+            raise OcrFailed(str(error)) from error
+        except GivenUp as error:
+            raise OcrFailed(f"{error}. Checksum {checksum}", final=True) from error
+        except (sqlite3.Error, OSError) as error:
+            # Without the ledger the budget cannot be enforced, so nothing is sent.
+            logger.error("The page ledger %s is not usable: %s", ledger.path, error)
+            raise OcrFailed("the page ledger is not usable") from error
 
     @staticmethod
     def _finish(
@@ -223,18 +225,20 @@ class MistralDocumentParser:
         straight = self._dir / "straight.pdf"
         try:
             # Mistral's coordinates refer to the file it receives, so this has to happen first.
-            ocrmypdf.ocr(
-                source,
-                straight,
-                **self._common(ocr),
-                output_type="pdf",
-                skip_text=True,
-                deskew=ocr.deskew,
-                rotate_pages=ocr.rotate,
-                rotate_pages_threshold=ocr.rotate_threshold,
-                # Tesseract may measure the orientation, but it adds no text.
-                tesseract_timeout=0,
-            )
+            # Without results the engine adds no text. It only measures how the pages lie.
+            with results_for(source, []):
+                ocrmypdf.ocr(
+                    source,
+                    straight,
+                    **self._common(ocr),
+                    output_type="pdf",
+                    mode="skip",
+                    pdf_renderer="fpdf2",
+                    plugins=["paperless_ocr_mistral.engine"],
+                    deskew=ocr.deskew,
+                    rotate_pages=ocr.rotate,
+                    rotate_pages_threshold=ocr.rotate_threshold,
+                )
         except Exception as error:
             logger.warning("Pages are not straightened (%s)", type(error).__name__)
             return source, count
@@ -264,9 +268,11 @@ class MistralDocumentParser:
             for key, value in (ocr.user_args or {}).items()
             if key not in OCR_RESERVED_USER_ARGS
         }
-        # Replaces invisible text of an earlier OCR run and leaves everything visible alone.
+        has_text = mime_type == PDF and pdf_born_digital_text(path, log=logger)[1]
         options |= {
-            "mode": "redo",
+            # Pages with their own text keep it. On scans, "redo" also replaces the invisible
+            # text of an earlier OCR run and leaves everything visible alone.
+            "mode": "skip" if has_text else "redo",
             "pdf_renderer": "fpdf2",
             "plugins": ["paperless_ocr_mistral.engine"],
         }
@@ -274,44 +280,15 @@ class MistralDocumentParser:
             with results_for(source, pages):
                 ocrmypdf.ocr(source, target, **options)
             self._archive = target
-            return
         except Exception as error:
-            logger.warning("No archive with Mistral's text (%s: %s)", type(error).__name__, error)
-        text = self._text
-        try:
-            self._tesseract(path, mime_type, produce_archive=True)
-        except ParseError:
-            logger.warning("The document is stored without an archive file")
-        self._text = text
-
-    def _fall_back(
-        self, path: Path, mime_type: str, produce_archive: bool, config: Config, reason: str
-    ) -> None:
-        if config.fallback == "abort":
-            raise ParseError(f"Mistral OCR failed: {reason}")
-        logger.warning("Mistral OCR failed: %s. Using Tesseract instead", reason)
-        self._tesseract(path, mime_type, produce_archive=produce_archive)
-        if not self._text.strip():
-            # Returning this would replace existing content with nothing when reprocessing.
-            raise ParseError(f"Mistral OCR failed: {reason}. Tesseract found no text either")
-
-    def _tesseract(self, path: Path, mime_type: str, *, produce_archive: bool) -> None:
-        from paperless.parsers.tesseract import RasterisedDocumentParser
-
-        with RasterisedDocumentParser() as parser:
-            parser.parse(path, mime_type, produce_archive=produce_archive)
-            self._text = parser.get_text()
-            self._date = parser.get_date()
-            archive = parser.get_archive_path()
-            if archive and Path(archive).is_file():
-                # The other parser deletes its directory on exit.
-                self._archive = Path(shutil.copy2(archive, self._dir / "archive-tesseract.pdf"))
+            # The recognised text matters more than the archive file.
+            logger.warning("No archive file (%s: %s)", type(error).__name__, error)
 
     def get_text(self) -> str:
         return self._text
 
     def get_date(self) -> datetime.datetime | None:
-        return self._date
+        return None
 
     def get_archive_path(self) -> Path | None:
         return self._archive

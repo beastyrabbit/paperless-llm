@@ -13,24 +13,13 @@ const url = z.url().refine((value) => {
 const probability = z.number().min(0).max(1);
 const route = z.enum(["cloud", "local"]);
 const model = z.object({ baseUrl: url, model: z.string().min(1) }).strict();
-export const fieldSchema = z
+const fieldRule = z
   .object({
-    name: z.string().min(1),
-    kind: z.enum([
-      "string",
-      "longtext",
-      "url",
-      "date",
-      "monetary",
-      "integer",
-      "float",
-      "boolean",
-      "select",
-    ]),
-    required: z.boolean().default(false),
-    semanticCheck: z.boolean().default(false),
-    description: z.string().optional(),
-    maxLength: z.number().int().positive().optional(),
+    /** Tells the model what belongs in the field. The field name is used without it. */
+    description: z.string().min(1).optional(),
+    /** Limits the field to these document types. */
+    documentTypes: z.array(z.string().min(1)).min(1).optional(),
+    ignore: z.boolean().default(false),
   })
   .strict();
 
@@ -47,7 +36,6 @@ export const configSchema = z
       .object({
         apiBaseUrl: url.default("https://api.typesafe.ai/v1/systemone"),
         model: z.string().default("jev-latest"),
-        shortlistLimit: z.number().int().min(1).max(253).default(50),
         thresholds: z
           .object({
             documentType: probability.default(0.9),
@@ -71,7 +59,6 @@ export const configSchema = z
       .default({
         apiBaseUrl: "https://api.typesafe.ai/v1/systemone",
         model: "jev-latest",
-        shortlistLimit: 50,
         thresholds: {
           documentType: 0.9,
           correspondent: 0.9,
@@ -95,6 +82,8 @@ export const configSchema = z
         review: z.string().default("ai:review"),
         failed: z.string().default("ai:failed"),
         curated: z.record(z.string(), z.string()).default({}),
+        /** Tags the service never sets. */
+        ignore: z.array(z.string()).default([]),
       })
       .strict()
       .default({
@@ -102,20 +91,15 @@ export const configSchema = z
         review: "ai:review",
         failed: "ai:failed",
         curated: {},
+        ignore: [],
       }),
-    documentTypes: z
-      .record(
-        z.string(),
-        z
-          .object({
-            titleTemplate: z.string().optional(),
-            llmRouting: z.enum(["cloud", "local", "none"]).optional(),
-            openFields: z.array(fieldSchema).default([]),
-            selectFields: z.array(z.string()).default([]),
-          })
-          .strict(),
-      )
-      .default({}),
+    /** Names of the archive owner. They are never the sender of a document. */
+    owner: z
+      .object({ names: z.array(z.string().min(1)).default([]) })
+      .strict()
+      .default({ names: [] }),
+    /** Rules for Paperless custom fields, by field name. Fields without a rule are filled too. */
+    fields: z.record(z.string(), fieldRule).default({}),
     documentLinks: z
       .object({
         enabled: z.boolean().default(false),
@@ -141,7 +125,6 @@ export const configSchema = z
         enabled: z.boolean().default(false),
         intervalMs: z.number().int().positive().default(30_000),
         leaseDurationMs: z.number().int().min(1000).default(300_000),
-        maxAttempts: z.number().int().positive().default(5),
         batchSize: z.number().int().positive().default(20),
       })
       .strict()
@@ -149,7 +132,6 @@ export const configSchema = z
         enabled: false,
         intervalMs: 30_000,
         leaseDurationMs: 300_000,
-        maxAttempts: 5,
         batchSize: 20,
       }),
     server: z
@@ -173,5 +155,4 @@ export const configSchema = z
   });
 
 export type Config = z.infer<typeof configSchema>;
-export type OpenField = z.infer<typeof fieldSchema>;
 export type Route = z.infer<typeof route>;

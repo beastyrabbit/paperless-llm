@@ -3,17 +3,24 @@
 Metadata processing for Paperless-ngx 3.5.1. One Node process serves the review
 UI, runs the polling worker, and journals work in SQLite.
 
-The service reads the text Paperless already stores. It does not perform OCR. The
-separate Paperless parser plugin in [ocr-plugin](ocr-plugin/README.md) does that
-with Mistral. It is installed in Paperless and licensed under GPL-3.0-or-later.
-TypeSafe Jev classifies closed-set metadata. An OpenAI-compatible cloud or local
-endpoint extracts only the applicable open fields. A bounded gate checks source
-quotes, types, catalog duplicates, and selected semantic claims before applying
-changes.
+It fills the title, date, correspondent, document type, storage path, tags and
+every custom field that exists in Paperless, in this order:
 
-It fills the title, date, correspondent, document type, storage path, curated tags
-and every custom field configured for the document type. An optional weekly job
-fills document-link fields, separately from metadata processing.
+1. **Text.** The Paperless parser plugin in [ocr-plugin](ocr-plugin/README.md)
+   reads every document with Mistral OCR. There is no other text recognition. A
+   document Mistral cannot read right now waits in a queue.
+2. **Choices.** TypeSafe Jev picks the type, sender, tags, storage path and all
+   select fields from what exists in Paperless.
+3. **New names.** Where no type or sender fits, a language model checks the whole
+   catalog again. Only then does it propose a new entry, which you decide on.
+4. **Remaining fields.** Once type and sender are settled, the language model reads
+   the title, date, numbers, amounts and texts as structured output.
+
+Before anything is written, a gate checks quotes, value types and the choice among
+several candidates. What is not certain waits for you. An optional weekly job fills
+document-link fields without AI.
+
+The plugin runs inside Paperless and is licensed under GPL-3.0-or-later.
 
 ## Run
 
@@ -22,14 +29,21 @@ Use Node 24 LTS and pnpm 9.15:
 ```sh
 pnpm install --frozen-lockfile
 cp config.example.yaml config.yaml
-# Edit URLs and document schemas. Inject secrets into the environment.
+# Edit URLs and your own names. Inject secrets into the environment.
 pnpm dev
 ```
 
-The application listens on port 3765. Review documents at `/`, jobs at
-`/activity`, and read-only configuration at `/config`.
+The application listens on port 3765. Its interface is German:
+
+- `/` shows where all documents of the archive stand.
+- `/pruefen` lists what waits for your decision.
+- `/verlauf` shows every document with its steps and errors.
+- `/einstellungen` shows the configuration, read-only.
+
 Create the configured `ai:requested` tag in Paperless and add it to a document to
-request metadata processing. Configure service tags with native matching disabled.
+request processing. A Paperless workflow can set it on every new document. Old
+documents can be processed in batches from the overview. Configure service tags
+with native matching disabled.
 
 Production deployments should run behind an authenticated reverse proxy. The UI
 has no built-in login. Docker Compose publishes port 3765 on `127.0.0.1` only.

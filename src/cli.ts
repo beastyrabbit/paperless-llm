@@ -4,9 +4,8 @@ import { loadConfig } from "./config/index.js";
 import { openDb } from "./db/db.js";
 import { LinkJob, linkDocuments } from "./links/job.js";
 import { PaperlessClient } from "./paperless/client.js";
+import { calibrate } from "./pipeline/calibrate.js";
 import type { Context } from "./pipeline/context.js";
-import { classify } from "./pipeline/layer2Classify.js";
-import { shortlist } from "./pipeline/shortlist.js";
 import { Worker } from "./pipeline/worker.js";
 import { JevClient } from "./providers/jev.js";
 import { LlmClient } from "./providers/llm.js";
@@ -23,74 +22,6 @@ export function createContext(): Context {
     paperless: new PaperlessClient(config.paperless, secrets.paperlessToken ?? ""),
     jev: new JevClient(config.jev, secrets.jevApiKey ?? ""),
     llm: new LlmClient(config.llm, secrets),
-  };
-}
-export async function calibrate(ctx: Context) {
-  const jevUsage = { calls: 0, inputTokens: 0, outputTokens: 0 };
-  ctx = {
-    ...ctx,
-    jev: ctx.jev.withAccounting((usage) => {
-      jevUsage.calls++;
-      jevUsage.inputTokens += usage.input_tokens;
-      jevUsage.outputTokens += usage.output_tokens;
-    }),
-  };
-  const catalog = await ctx.paperless.catalog(),
-    docs = await ctx.paperless.listDocuments();
-  const report: Record<
-    string,
-    { total: number; matched: number; accepted: number; shortlistHits?: number }
-  > = {};
-  for (const doc of docs) {
-    // Ask for the type even where Paperless has one: that is the comparison.
-    const layer2 = await classify(ctx, { ...doc, document_type: null }, catalog);
-    for (const kind of ["correspondent", "document_type"] as const) {
-      if (doc[kind] === null) continue;
-      const entities = kind === "correspondent" ? catalog.correspondents : catalog.document_types;
-      const field = layer2.fields.find((entry) => entry.field === kind);
-      report[kind] ??= { total: 0, matched: 0, accepted: 0, shortlistHits: 0 };
-      const row = report[kind];
-      row.total++;
-      if (field?.passed) row.accepted++;
-      if (field?.passed && field.value === doc[kind]) row.matched++;
-      if (
-        shortlist(doc.content, entities, ctx.config.jev.shortlistLimit).entities.some(
-          (entry) => entry.id === doc[kind],
-        )
-      )
-        row.shortlistHits = (row.shortlistHits ?? 0) + 1;
-    }
-    for (const field of layer2.fields.filter((entry) =>
-      /^(tag:|custom:|storage_path$)/.test(entry.field),
-    )) {
-      const expected = field.field.startsWith("tag:")
-        ? doc.tags.includes(Number(field.checks?.tagId))
-        : field.field === "storage_path"
-          ? (doc.storage_path ?? undefined)
-          : doc.custom_fields.find((entry) => entry.field === field.checks?.customFieldId)?.value;
-      if (expected === undefined) continue;
-      report[field.field] ??= { total: 0, matched: 0, accepted: 0 };
-      const row = report[field.field] ?? { total: 0, matched: 0, accepted: 0 };
-      row.total++;
-      if (field.passed) row.accepted++;
-      if (field.passed && field.value === expected) row.matched++;
-    }
-  }
-  return {
-    documents: docs.length,
-    jevUsage,
-    fields: Object.fromEntries(
-      Object.entries(report).map(([field, row]) => [
-        field,
-        {
-          ...row,
-          precisionAgainstExistingMetadata: row.accepted ? row.matched / row.accepted : null,
-          ...(row.shortlistHits === undefined
-            ? {}
-            : { shortlistRecall: row.total ? row.shortlistHits / row.total : null }),
-        },
-      ]),
-    ),
   };
 }
 export async function runCommand(args: string[], ctx: Context): Promise<unknown> {
@@ -150,8 +81,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.log(json(result));
       ctx.db.close();
     }
-  } catch {
-    console.error("Command failed. Check configuration and service connectivity.");
+  } catch (error) {
+    // Without a context the configuration was refused. That message names keys, never secrets.
+    console.error(
+      ctx || !(error instanceof Error)
+        ? "Command failed. Check configuration and service connectivity."
+        : `Could not start: ${error.message}`,
+    );
     ctx?.db.close();
     process.exitCode = 1;
   }

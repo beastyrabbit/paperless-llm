@@ -6,7 +6,6 @@ paperless:
 jev:
   apiBaseUrl: https://api.typesafe.ai/v1/systemone
   model: jev-latest
-  shortlistLimit: 50
   thresholds:
     documentType: 0.9
     correspondent: 0.9
@@ -27,25 +26,19 @@ tags:
   requested: ai:requested
   review: ai:review
   failed: ai:failed
+  # What a tag means, for tags whose name does not say it.
   curated:
     finance: Financial and banking documents
-documentTypes:
-  Invoice:
-    titleTemplate: "{correspondent} - {invoice_number}"
-    llmRouting: cloud
-    openFields:
-      - name: invoice_number
-        kind: string
-        required: true
-        maxLength: 128
-      - name: invoice_date
-        kind: date
-        required: true
-      - name: total
-        kind: monetary
-        required: true
-        semanticCheck: true
-    selectFields: []
+# Your own names. They are the recipient of your documents, never the sender.
+owner:
+  names: []
+# Every custom field in Paperless is filled. A rule is optional and makes the result better.
+fields: {}
+  # Invoice total:
+  #   description: Gross amount to pay, including tax
+  #   documentTypes: [Invoice]
+  # Private note:
+  #   ignore: true
 # Weekly job, independent of polling. It links documents that share a number.
 documentLinks:
   enabled: false
@@ -59,7 +52,6 @@ polling:
   enabled: false
   intervalMs: 30000
   leaseDurationMs: 300000
-  maxAttempts: 5
   batchSize: 20
 server:
   port: 3765

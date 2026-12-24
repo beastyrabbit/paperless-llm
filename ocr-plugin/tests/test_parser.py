@@ -4,6 +4,8 @@ import base64
 import io
 import logging
 import subprocess
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -11,6 +13,7 @@ import pikepdf
 import pytest
 from conftest import LINES, Mistral, draw_page
 from documents.parsers import ParseError
+from ocrmypdf.builtin_plugins import tesseract_ocr
 from paperless.models import ApplicationConfiguration
 from paperless.parsers import ParserContext, ParserProtocol
 from paperless.parsers.registry import get_parser_registry
@@ -18,10 +21,13 @@ from paperless.parsers.tesseract import RasterisedDocumentParser
 from PIL import Image
 
 from paperless_ocr_mistral import engine, images
+from paperless_ocr_mistral import ledger as ledger_module
 from paperless_ocr_mistral import parser as parser_module
 from paperless_ocr_mistral.config import ledger_path
 from paperless_ocr_mistral.ledger import Ledger
 from paperless_ocr_mistral.parser import MIME_TYPES, PDF, MistralDocumentParser
+from paperless_ocr_mistral.state import is_marker
+from paperless_ocr_mistral.status import main
 
 
 def pdftotext(path: Path, *options: str) -> str:
@@ -34,29 +40,50 @@ def sent_pdf(mistral: Mistral) -> bytes:
 
 
 def latest() -> list[tuple[str, str, str, str]]:
-    return Ledger(ledger_path()).not_by_mistral()
+    return Ledger(ledger_path()).unfinished()
 
 
 def used() -> int:
     return Ledger(ledger_path()).used_today()
 
 
+@pytest.fixture(autouse=True)
+def no_tesseract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails every test in which Paperless' own OCR would run."""
+
+    def refuse(*_args: object, **_options: object) -> None:
+        pytest.fail("Tesseract was used")
+
+    monkeypatch.setattr(RasterisedDocumentParser, "parse", refuse)
+    monkeypatch.setattr(tesseract_ocr.TesseractOcrEngine, "generate_hocr", staticmethod(refuse))
+    monkeypatch.setattr(tesseract_ocr.TesseractOcrEngine, "generate_pdf", staticmethod(refuse))
+
+
 @pytest.fixture
-def tesseract(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
-    """Replaces the slow engine and records its calls."""
-    calls: list[Path] = []
+def stored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[Path, str], Path]:
+    """Puts a file where Paperless keeps its originals and gives the document a text."""
 
-    def parse(self, document_path, mime_type, *, produce_archive=True):
-        calls.append(document_path)
-        self.text = "Text von Tesseract"
-        if produce_archive:
-            self.archive_path = self.tempdir / "archive.pdf"
-            with pikepdf.new() as pdf:
-                pdf.add_blank_page()
-                pdf.save(self.archive_path)
+    def store(source: Path, content: str) -> Path:
+        originals = tmp_path / "originals"
+        originals.mkdir(exist_ok=True)
+        monkeypatch.setattr(parser_module.settings, "ORIGINALS_DIR", originals)
+        path = originals / "0000001.pdf"
+        path.write_bytes(source.read_bytes())
 
-    monkeypatch.setattr(RasterisedDocumentParser, "parse", parse)
-    return calls
+        class Documents:
+            @staticmethod
+            def filter(checksum: str):
+                assert checksum == parser_module.compute_checksum(path)
+                return Documents
+
+            @staticmethod
+            def values_list(_field: str):
+                return [(content,)]
+
+        monkeypatch.setattr("documents.models.Document.objects", Documents)
+        return path
+
+    return store
 
 
 # --- registration
@@ -68,23 +95,26 @@ def test_paperless_discovers_and_prefers_the_plugin(monkeypatch: pytest.MonkeyPa
         assert registry.get_parser_for_file(mime_type, "x") is MistralDocumentParser
         local = registry.get_parser_for_file(mime_type, "x", allow_remote=False)
         assert local is RasterisedDocumentParser
+    # Without a key the plugin must not leave the document to Tesseract.
     monkeypatch.delenv("PAPERLESS_MISTRAL_API_KEY")
-    assert registry.get_parser_for_file(PDF, "x") is RasterisedDocumentParser
+    assert registry.get_parser_for_file(PDF, "x") is MistralDocumentParser
     with MistralDocumentParser() as parser:
         assert isinstance(parser, ParserProtocol)
 
 
-def test_declines_when_ocr_is_off_or_a_setting_is_wrong(
-    environment: ApplicationConfiguration, monkeypatch: pytest.MonkeyPatch, caplog
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("API_KEY", ""), ("PAGES_PER_DAY", "many"), ("ENDPOINT", "ftp://x")],
+)
+def test_document_waits_while_settings_are_unusable(
+    scan: Path, mistral: Mistral, monkeypatch: pytest.MonkeyPatch, name: str, value: str
 ) -> None:
-    environment.mode = "off"
-    assert MistralDocumentParser.score(PDF, "x") is None
-    environment.mode = "auto"
-    assert MistralDocumentParser.score(PDF, "x") == 30
-    monkeypatch.setenv("PAPERLESS_MISTRAL_PAGES_PER_DAY", "many")
-    with caplog.at_level(logging.ERROR):
-        assert MistralDocumentParser.score(PDF, "x") is None
-    assert "PAPERLESS_MISTRAL_PAGES_PER_DAY" in caplog.text
+    monkeypatch.setenv(f"PAPERLESS_MISTRAL_{name}", value)
+    with MistralDocumentParser() as parser:
+        parser.parse(scan, PDF)
+        assert parser.get_text().startswith(f"[OCR pending: PAPERLESS_MISTRAL_{name}")
+        assert parser.get_thumbnail(scan, PDF).is_file()
+    assert mistral.requests == []
 
 
 # --- recognition
@@ -134,21 +164,19 @@ def test_text_layer_position_matches_the_scan(scan: Path) -> None:
     assert float(values["yMin"]) == pytest.approx(200 / 2339 * 841.9, abs=20)
 
 
-def test_pdf_with_text_stays_local(tmp_path: Path, scan: Path, mistral: Mistral) -> None:
+def test_pdf_with_text_is_read_by_mistral_and_keeps_its_own_text_layer(
+    tmp_path: Path, scan: Path, mistral: Mistral
+) -> None:
     with MistralDocumentParser() as parser:
         parser.parse(scan, PDF)
         digital = tmp_path / "digital.pdf"
         digital.write_bytes(parser.get_archive_path().read_bytes())
-    mistral.requests.clear()
-    with MistralDocumentParser() as parser:
-        parser.parse(digital, PDF, produce_archive=False)
-        assert "RE-2026-0012" in parser.get_text()
-        assert parser.get_archive_path() is None
+    mistral.respond = lambda: mistral.pages(["Neu gelesen"], ["Seite zwei"])
     with MistralDocumentParser() as parser:
         parser.parse(digital, PDF)
-        assert "RE-2026-0012" in parser.get_text()
-        assert parser.get_archive_path().is_file()
-    assert mistral.requests == []
+        assert parser.get_text() == "Neu gelesen\n\nSeite zwei"
+        assert "RE-2026-0012" in pdftotext(parser.get_archive_path())
+    assert len(mistral.requests) == 2
 
 
 def test_scan_is_recognised_even_without_an_archive(scan: Path, mistral: Mistral) -> None:
@@ -223,7 +251,6 @@ def test_limited_request_carries_no_object_of_the_original(
 def test_nothing_is_sent_if_the_limit_cannot_be_applied(
     scan: Path,
     mistral: Mistral,
-    tesseract: list[Path],
     environment: ApplicationConfiguration,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -234,10 +261,9 @@ def test_nothing_is_sent_if_the_limit_cannot_be_applied(
 
     monkeypatch.setattr(parser_module.subprocess, "run", fail)
     monkeypatch.setattr(MistralDocumentParser, "_prepare", lambda self, path, *_: (path, 2))
-    monkeypatch.setattr(parser_module, "pdf_born_digital_text", lambda *_, **__: (None, False))
     with MistralDocumentParser() as parser:
         parser.parse(scan, PDF)
-        assert parser.get_text() == "Text von Tesseract"
+        assert parser.get_text() == "[OCR blocked: the file could not be prepared]"
     assert mistral.requests == []
 
 
@@ -338,85 +364,143 @@ def unreachable() -> httpx.Response:
 
 
 @pytest.mark.parametrize(
-    ("respond", "requests", "pages", "reason"),
+    ("respond", "requests", "pages", "state", "reason"),
     [
-        (unreachable, 3, 0, "could not be reached"),
-        (broken, 1, 2, "ReadTimeout"),
-        (lambda: httpx.Response(429), 3, 0, "HTTP 429"),
-        (lambda: httpx.Response(429, headers={"retry-after": "600"}), 1, 0, "HTTP 429"),
-        (lambda: httpx.Response(401, text="secret body"), 1, 0, "HTTP 401"),
-        (lambda: httpx.Response(307, headers={"location": "http://evil.test"}), 1, 0, "HTTP 307"),
-        (lambda: httpx.Response(503), 1, 2, "HTTP 503"),
-        (lambda: httpx.Response(200, text="<html>"), 1, 2, "could not be read"),
-        (lambda: httpx.Response(200, json={"pages": []}), 1, 2, "every page"),
-        (lambda: Mistral.pages(LINES), 1, 2, "every page"),
-        (lambda: Mistral.pages([""], [" "]), 1, 2, "no text"),
+        (unreachable, 3, 0, "pending", "could not be reached"),
+        (broken, 1, 2, "pending", "ReadTimeout"),
+        (lambda: httpx.Response(429), 3, 0, "pending", "HTTP 429"),
+        (lambda: httpx.Response(429, headers={"retry-after": "600"}), 1, 0, "pending", "HTTP 429"),
+        (lambda: httpx.Response(401, text="secret body"), 1, 0, "pending", "HTTP 401"),
+        (
+            lambda: httpx.Response(307, headers={"location": "http://evil.test"}),
+            1,
+            0,
+            "pending",
+            "HTTP 307",
+        ),
+        (lambda: httpx.Response(422), 1, 0, "blocked", "HTTP 422"),
+        (lambda: httpx.Response(503), 1, 2, "pending", "HTTP 503"),
+        (lambda: httpx.Response(200, text="<html>"), 1, 2, "pending", "could not be read"),
+        (lambda: httpx.Response(200, json={"pages": []}), 1, 2, "pending", "every page"),
+        (lambda: Mistral.pages(LINES), 1, 2, "pending", "every page"),
     ],
 )
-def test_tesseract_takes_over(
+def test_new_document_is_stored_and_waits(
     scan: Path,
     mistral: Mistral,
-    tesseract: list[Path],
     caplog,
     respond,
     requests: int,
     pages: int,
+    state: str,
     reason: str,
 ) -> None:
     mistral.respond = respond
     with caplog.at_level(logging.WARNING), MistralDocumentParser() as parser:
         parser.parse(scan, PDF)
-        assert parser.get_text() == "Text von Tesseract"
-        assert parser.get_archive_path().is_file()
-    assert tesseract == [scan]
+        assert parser.get_text().startswith(f"[OCR {state}: ")
+        assert reason in parser.get_text()
+        assert is_marker(parser.get_text())
+        assert parser.get_archive_path() is None
     assert len(mistral.requests) == requests
     assert used() == pages
     [(_, _, outcome, noted)] = latest()
-    assert outcome == "tesseract" and reason in noted
-    assert reason in caplog.text
+    assert outcome == ("uncertain" if pages else "failed") and reason in noted
     assert "secret body" not in caplog.text and "not-a-key" not in caplog.text
 
 
+def test_blank_document_is_finished(scan: Path, mistral: Mistral) -> None:
+    mistral.respond = lambda: mistral.pages([""], [" "])
+    with MistralDocumentParser() as parser:
+        parser.parse(scan, PDF)
+        assert parser.get_text() == "[OCR blank]"
+    assert latest() == []
+
+
+@pytest.mark.parametrize("respond", [unreachable, lambda: Mistral.pages([""], [""])])
+def test_reprocessing_never_replaces_text_with_a_marker(
+    scan: Path, mistral: Mistral, stored, respond
+) -> None:
+    mistral.respond = respond
+    path = stored(scan, "Vorhandener Text")
+    with MistralDocumentParser() as parser, pytest.raises(ParseError):
+        parser.parse(path, PDF)
+
+
+@pytest.mark.parametrize("content", ["", "[OCR pending: gestern]", "[OCR blank]"])
+def test_reprocessing_finishes_or_updates_a_waiting_document(
+    scan: Path, mistral: Mistral, stored, content: str
+) -> None:
+    path = stored(scan, content)
+    ready = mistral.respond
+    mistral.respond = unreachable
+    with MistralDocumentParser() as parser:
+        parser.parse(path, PDF)
+        assert parser.get_text() == "[OCR pending: Mistral could not be reached]"
+    mistral.respond = ready
+    with MistralDocumentParser() as parser:
+        parser.parse(path, PDF)
+        assert LINES[1] in parser.get_text()
+
+
+def test_possibly_charged_attempts_wait_longer_and_end(
+    scan: Path, mistral: Mistral, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [datetime(2026, 12, 1, tzinfo=UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(ledger_module, "datetime", Clock)
+    mistral.respond = broken
+
+    def attempt() -> str:
+        with MistralDocumentParser() as parser:
+            parser.parse(scan, PDF)
+            return parser.get_text()
+
+    for number, hours in enumerate(ledger_module.UNCERTAIN_WAIT, start=1):
+        assert "ReadTimeout" in attempt()
+        assert "wait until" in attempt()
+        assert len(mistral.requests) == number
+        clock[0] += timedelta(hours=hours)
+    assert "ReadTimeout" in attempt()
+    clock[0] += timedelta(days=30)
+    text = attempt()
+    assert text.startswith("[OCR blocked: 5 attempts") and "Checksum" in text
+    assert len(mistral.requests) == 5
+    assert main(["allow", text.split()[-1].rstrip("]")]) == 0
+    mistral.respond = lambda: mistral.pages(LINES, ["Seite zwei"])
+    assert LINES[1] in attempt()
+
+
 def test_budget_is_shared_and_checked_before_sending(
-    scan: Path, mistral: Mistral, tesseract: list[Path], monkeypatch: pytest.MonkeyPatch
+    scan: Path, mistral: Mistral, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("PAPERLESS_MISTRAL_PAGES_PER_DAY", "3")
+    texts = []
     for _ in range(2):
         with MistralDocumentParser() as parser:
             parser.parse(scan, PDF)
+            texts.append(parser.get_text())
     assert len(mistral.requests) == 1
-    assert len(tesseract) == 1
     assert used() == 2
-    assert "budget" in latest()[0][3]
+    assert "budget is used up" in texts[1]
 
 
 def test_nothing_is_sent_without_a_usable_ledger(
-    scan: Path, mistral: Mistral, tesseract: list[Path], monkeypatch: pytest.MonkeyPatch
+    scan: Path, mistral: Mistral, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("PAPERLESS_MISTRAL_LEDGER", "/nonexistent/ledger.sqlite3")
     with MistralDocumentParser() as parser:
         parser.parse(scan, PDF)
-        assert parser.get_text() == "Text von Tesseract"
+        assert parser.get_text() == "[OCR pending: the page ledger is not usable]"
     assert mistral.requests == []
 
 
-def test_abort_mode_and_double_failure_raise(
-    scan: Path, mistral: Mistral, tesseract: list[Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    mistral.respond = lambda: httpx.Response(503)
-    monkeypatch.setattr(RasterisedDocumentParser, "get_text", lambda self: "")
-    with MistralDocumentParser() as parser, pytest.raises(ParseError, match="no text either"):
-        parser.parse(scan, PDF)
-    monkeypatch.setenv("PAPERLESS_MISTRAL_FALLBACK", "abort")
-    tesseract.clear()
-    with MistralDocumentParser() as parser, pytest.raises(ParseError, match="HTTP 503"):
-        parser.parse(scan, PDF)
-    assert tesseract == []
-
-
-def test_paid_text_survives_a_failed_archive(
-    scan: Path, tesseract: list[Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_paid_text_survives_a_failed_archive(scan: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fail(*_args: object) -> None:
         raise RuntimeError("renderer")
 
@@ -424,13 +508,15 @@ def test_paid_text_survives_a_failed_archive(
     with MistralDocumentParser() as parser:
         parser.parse(scan, PDF)
         assert LINES[1] in parser.get_text()
-        assert parser.get_archive_path().name == "archive-tesseract.pdf"
+        assert parser.get_archive_path() is None
+        assert parser.get_thumbnail(scan, PDF).is_file()
     assert used() == 2
 
 
-def test_real_tesseract_fallback(scan: Path, mistral: Mistral) -> None:
-    mistral.respond = lambda: httpx.Response(503)
+def test_files_mistral_cannot_get_are_blocked(tmp_path: Path, mistral: Mistral) -> None:
+    path = tmp_path / "broken.pdf"
+    path.write_bytes(b"%PDF-1.4 broken")
     with MistralDocumentParser() as parser:
-        parser.parse(scan, PDF)
-        assert "1.234,56" in parser.get_text()
-        assert "1.234,56" in pdftotext(parser.get_archive_path())
+        parser.parse(path, PDF)
+        assert parser.get_text() == "[OCR blocked: the file could not be prepared]"
+    assert mistral.requests == []

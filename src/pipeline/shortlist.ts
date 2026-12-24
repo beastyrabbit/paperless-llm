@@ -1,4 +1,5 @@
 import type { Entity } from "../paperless/client.js";
+import { MAX_OPTIONS } from "../providers/jev.js";
 
 export const NONE = "__NONE_APPLIES__";
 export const UNRESOLVED = "__UNRESOLVED__";
@@ -30,29 +31,29 @@ export function similarity(a: string, b: string) {
 }
 const containsWords = (text: string, words: string) =>
   Boolean(words) && ` ${text} `.includes(` ${words} `);
-export function shortlist(text: string, entities: Entity[], limit = 50) {
-  if (limit < 1 || limit > 253) throw new Error("Shortlist limit must be 1..253");
+
+/** Names that sound alike, most similar first. */
+export function nearest(name: string, entities: Entity[], limit = 5): Entity[] {
+  return entities
+    .map((entity) => ({ entity, score: similarity(name, entity.name) }))
+    .filter(({ score }) => score >= 0.4)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map(({ entity }) => entity);
+}
+/** All entities as long as they fit into one question, otherwise those the text points to. */
+export function options(text: string, entities: Entity[], limit = MAX_OPTIONS - 2): Entity[] {
+  if (entities.length <= limit) return entities;
   const normalized = normalize(text);
   const tokens = new Set(normalized.split(" "));
-  const windows = text.split(/[\n.!?]/).filter(Boolean);
-  const ranked = entities
+  return entities
     .map((entity) => {
       const name = normalize(entity.name);
       const words = name.split(" ");
       const overlap = words.filter((word) => tokens.has(word)).length / Math.max(words.length, 1);
-      const score =
-        (containsWords(normalized, name) ? 2 : overlap) +
-        Math.max(0, ...windows.map((window) => similarity(entity.name, window)));
-      return { entity, score };
+      return { entity, score: containsWords(normalized, name) ? 2 : overlap };
     })
     .sort((a, b) => b.score - a.score || a.entity.id - b.entity.id)
-    .slice(0, limit);
-  return {
-    entities: ranked.map(({ entity }) => entity),
-    criteria: Object.fromEntries([
-      ...ranked.map(({ entity }) => [String(entity.id), entity.name]),
-      [NONE, "None of the listed entities applies"],
-      [UNRESOLVED, "Insufficient evidence or ambiguous"],
-    ]) as Record<string, string>,
-  };
+    .slice(0, limit)
+    .map(({ entity }) => entity);
 }

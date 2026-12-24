@@ -17,16 +17,14 @@ export interface Context {
 export interface Candidate {
   field: string;
   value: unknown;
+  /** Safe enough to be written without a person looking at it. */
   passed: boolean;
-  confidence: number;
+  confidence?: number;
   evidenceQuote?: string | null;
   newEntity?: { kind: EntityKind; name: string };
   checks?: Record<string, unknown>;
-  templateInputs?: string[];
 }
-export const entitiesOf = (catalog: Catalog, kind: EntityKind) =>
-  kind === "correspondent"
-    ? catalog.correspondents
-    : kind === "document_type"
-      ? catalog.document_types
-      : catalog.tags;
+export const entitiesOf = (catalog: Catalog, kind: EntityKind) => {
+  if (kind === "correspondent") return catalog.correspondents;
+  return kind === "document_type" ? catalog.document_types : catalog.tags;
+};

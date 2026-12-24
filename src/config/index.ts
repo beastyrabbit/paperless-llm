@@ -3,7 +3,7 @@ import { parse } from "yaml";
 import { sha256 } from "../util.js";
 import { type Config, configSchema } from "./schema.js";
 
-export type { Config, OpenField, Route } from "./schema.js";
+export type { Config, Route } from "./schema.js";
 export interface Secrets {
   paperlessToken?: string;
   jevApiKey?: string;
@@ -36,10 +36,15 @@ function dropRetiredKeys(value: unknown) {
   // Dropping "document" silently would start writing fields that used to wait for review.
   if (raw?.stagingMode === "document")
     throw new Error("stagingMode: document is no longer supported; remove the key to continue");
+  if (raw?.documentTypes && Object.keys(raw.documentTypes).length)
+    throw new Error("documentTypes is no longer supported; move the field rules to fields");
+  drop(raw, "documentTypes", "documentTypes");
   drop(raw, "stagingMode", "stagingMode");
   drop(raw, "ocr", "ocr");
   const jev = raw?.jev as { thresholds?: unknown } | undefined;
+  drop(jev, "shortlistLimit", "jev.shortlistLimit");
   drop(jev?.thresholds, "consolidation", "jev.thresholds.consolidation");
+  drop(raw?.polling, "maxAttempts", "polling.maxAttempts");
   return { raw, retired };
 }
 export function parseConfig(value: unknown) {

@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { JevClient } from "../src/providers/jev.js";
 import { LlmClient } from "../src/providers/llm.js";
 import { Fixture, respond } from "./helpers.js";
 
@@ -53,85 +52,73 @@ describe("Paperless client", () => {
   });
 });
 describe("Jev", () => {
-  it("parses choice and noul against the published named-answer contract", async () => {
+  const choice = (criteria: Record<string, string>) =>
+    ({ type: "choice", instructions: "pick", criteria }) as const;
+  const noul = { type: "noul", instructions: "check" } as const;
+  it("answers several questions with one request and records the usage", async () => {
     fixture = new Fixture();
-    expect((await fixture.ctx.jev.choice("source", "pick", { a: "A", b: "B" })).value).toBe("a");
-    expect((await fixture.ctx.jev.noul("source", "check")).value).toBe(true);
-    expect(fixture.providerCalls("jev.test")[0]?.body).toMatchObject({
-      model: "jev-latest",
-      state: "source",
-      questions: { result: { type: "choice" } },
-    });
-  });
-  it("accepts confident negative noul decisions and records token/cost usage", async () => {
-    fixture = new Fixture();
-    fixture.jev = () => ({ type: "noul", noul: 0.01 });
+    fixture.jev = (question) => (question.type === "choice" ? ["b", 0.7] : 0.01);
     const account = vi.fn();
-    const client = new JevClient(fixture.ctx.config.jev, "fixture", fixture.request, account);
-    expect(await client.noul("source", "check")).toMatchObject({ value: false, confidence: 0.99 });
+    const client = fixture.ctx.jev.withAccounting(account);
+    expect(await client.decide("source", { x: choice({ a: "A", b: "B" }), y: noul })).toEqual({
+      x: { value: "b", confidence: 0.7 },
+      y: { value: "no", confidence: 0.99 },
+    });
     expect(account).toHaveBeenCalledWith({ input_tokens: 100, output_tokens: 10, cost: 0.01 });
+    expect(fixture.calls).toHaveLength(1);
+    expect(fixture.calls[0]?.body).toMatchObject({ model: "jev-latest", state: "source" });
   });
   it("rejects excessive choices, invalid probabilities, and unknown answers", async () => {
     fixture = new Fixture();
-    await expect(
-      fixture.ctx.jev.choice(
-        "x",
-        "x",
-        Object.fromEntries(Array.from({ length: 256 }, (_, index) => [index, "value"])),
-      ),
-    ).rejects.toThrow("255");
+    const many = Object.fromEntries(Array.from({ length: 256 }, (_, i) => [i, "value"]));
+    await expect(fixture.ctx.jev.decide("x", { x: choice(many) })).rejects.toThrow("255");
+    await expect(fixture.ctx.jev.decide("x", { x: choice({}) })).rejects.toThrow("255");
     expect(fixture.calls).toHaveLength(0);
-    fixture.jev = () => ({ type: "noul", noul: 1.1 });
-    await expect(fixture.ctx.jev.noul("x", "x")).rejects.toThrow();
-    fixture.jev = () => ({
-      type: "choice",
-      choice: "unknown",
-      confidence: 0.9,
-      probabilities: { unknown: 1 },
-    });
-    await expect(fixture.ctx.jev.choice("x", "x", { yes: "yes" })).rejects.toThrow("unknown");
+    fixture.jev = () => 1.1;
+    await expect(fixture.ctx.jev.decide("x", { x: noul })).rejects.toThrow();
+    fixture.jev = () => ["unknown"];
+    await expect(fixture.ctx.jev.decide("x", { x: choice({ a: "A" }) })).rejects.toThrow("unknown");
+    fixture.jev = () => 0.5;
+    await expect(fixture.ctx.jev.decide("x", { x: choice({ a: "A" }) })).rejects.toThrow("match");
   });
 });
-describe("OpenAI-compatible structured extraction", () => {
-  it("repairs invalid JSON at most once and records both calls", async () => {
+describe("OpenAI-compatible structured answers", () => {
+  const schema = z.strictObject({ value: z.number().nullable() });
+  const run = (route?: "cloud" | "local", client = fixture.ctx.llm) =>
+    client.structured("answer", schema, "system", "{}", route);
+  it("sends a strict schema and repairs an answer at most once", async () => {
     fixture = new Fixture();
-    fixture.completions = ["not json", '{"value":42}'];
+    const answers = ["not json", '{"value":42}', '{"value":"x"}', '{"other":1}', '{"value":1}'];
+    fixture.llm.answer = () => answers.shift();
     const account = vi.fn();
-    const client = new LlmClient(
-      fixture.ctx.config.llm,
-      { llmApiKey: "fixture" },
-      fixture.request,
-      account,
-    );
-    expect(
-      await client.extractStructured(z.object({ value: z.number() }), "system", "source"),
-    ).toEqual({ value: 42 });
+    expect(await run("cloud", fixture.ctx.llm.withAccounting(account))).toEqual({ value: 42 });
     expect(account).toHaveBeenCalledTimes(2);
-    expect(fixture.providerCalls("cloud.test")[1]?.body).toMatchObject({
-      response_format: { type: "json_object" },
+    expect(fixture.calls[1]?.body).toMatchObject({
+      response_format: {
+        type: "json_schema",
+        json_schema: { name: "answer", strict: true, schema: { additionalProperties: false } },
+      },
       messages: expect.arrayContaining([
         expect.objectContaining({ content: expect.stringContaining("Repair") }),
       ]),
     });
+    await expect(run()).rejects.toThrow("requested structure");
+    expect(answers).toHaveLength(1);
   });
-  it("does not repair indefinitely after schema failures", async () => {
+  it.each([
+    [{ message: { refusal: "no" } }, "refused"],
+    [{ finish_reason: "length", message: { content: '{"value":1}' } }, "cut off"],
+  ])("does not accept %j", async (choice, message) => {
     fixture = new Fixture();
-    fixture.completions = ['{"value":"wrong"}', '{"value":"still wrong"}', '{"value":42}'];
-    await expect(
-      fixture.ctx.llm.extractStructured(z.object({ value: z.number() }), "s", "u"),
-    ).rejects.toThrow("invalid structured JSON");
-    expect(fixture.providerCalls("cloud.test")).toHaveLength(2);
+    fixture.fail = () => respond({ choices: [choice] });
+    await expect(run()).rejects.toThrow(message);
   });
   it("routes locally without a cloud key and rejects missing cloud credentials", async () => {
     fixture = new Fixture();
-    fixture.completions = ['{"value":42}'];
+    fixture.llm.answer = () => ({ value: 42 });
     const client = new LlmClient(fixture.ctx.config.llm, {}, fixture.request);
-    expect(
-      await client.extractStructured(z.object({ value: z.number() }), "s", "u", "local"),
-    ).toEqual({ value: 42 });
+    expect(await run("local", client)).toEqual({ value: 42 });
     expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
-    await expect(
-      client.extractStructured(z.object({ value: z.number() }), "s", "u", "cloud"),
-    ).rejects.toThrow("LLM_API_KEY");
+    await expect(run("cloud", client)).rejects.toThrow("LLM_API_KEY");
   });
 });

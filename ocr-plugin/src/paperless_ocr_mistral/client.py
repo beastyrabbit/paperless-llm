@@ -11,9 +11,13 @@ import httpx
 
 from paperless_ocr_mistral.config import Config
 
+#: This alias always points to the newest OCR model.
+MODEL = "mistral-ocr-latest"
 #: Documented limit of the Mistral OCR API.
 MAX_BYTES = 50_000_000
 ATTEMPTS = 3
+#: Mistral refuses the file itself, not the moment, the key or the account.
+REJECTED = (400, 413, 415, 422)
 MAX_WAIT = 30.0
 
 
@@ -21,12 +25,14 @@ class OcrFailed(Exception):
     """Mistral gave no usable result.
 
     ``billable`` is False only if the request certainly was not processed.
+    ``final`` means that the same file would fail again.
     """
 
-    def __init__(self, reason: str, *, billable: bool) -> None:
+    def __init__(self, reason: str, *, billable: bool = False, final: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
         self.billable = billable
+        self.final = final
 
 
 @dataclass(frozen=True)
@@ -55,9 +61,9 @@ def recognise(
 ) -> list[Page]:
     """Send the first ``page_count`` pages and return them in order."""
     if len(pdf) > MAX_BYTES:
-        raise OcrFailed("the file exceeds the 50 MB limit of Mistral", billable=False)
+        raise OcrFailed("the file exceeds the 50 MB limit of Mistral", final=True)
     payload = {
-        "model": config.model,
+        "model": MODEL,
         "document": {
             "type": "document_url",
             "document_url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
@@ -76,8 +82,6 @@ def recognise(
     pages.sort(key=lambda page: page.index)
     if [page.index for page in pages] != list(range(page_count)):
         raise OcrFailed("the response does not contain every page", billable=True)
-    if not any(page.markdown.strip() for page in pages):
-        raise OcrFailed("no text was recognised", billable=True)
     return pages
 
 
@@ -91,7 +95,7 @@ def _post(client: httpx.Client, config: Config, payload: dict[str, Any]) -> http
                 headers={"Authorization": f"Bearer {config.api_key}"},
             )
         except (httpx.ConnectError, httpx.ConnectTimeout):
-            failure = OcrFailed("Mistral could not be reached", billable=False)
+            failure = OcrFailed("Mistral could not be reached")
         except httpx.HTTPError as error:
             # The document may have been processed. Repeating it could be charged twice.
             raise OcrFailed(
@@ -103,6 +107,7 @@ def _post(client: httpx.Client, config: Config, payload: dict[str, Any]) -> http
             failure = OcrFailed(
                 f"Mistral answered HTTP {response.status_code}",
                 billable=response.status_code >= 500,
+                final=response.status_code in REJECTED,
             )
             if response.status_code != httpx.codes.TOO_MANY_REQUESTS:
                 raise failure

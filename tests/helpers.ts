@@ -40,10 +40,34 @@ export function document(id = 1, values: Partial<PaperlessDocument> = {}): Paper
     added: "2026-11-21T10:00:00Z",
     modified: "2026-11-21T10:00:00Z",
     created: "2026-11-21",
+    original_file_name: "scan.pdf",
     page_count: 2,
     tags: [10, 99],
     ...values,
   });
+}
+interface JevRequest {
+  questions: Record<string, JevQuestion>;
+}
+interface LlmRequest {
+  messages: { content: string }[];
+  response_format: {
+    json_schema: {
+      name: string;
+      schema: { properties: Record<string, { description?: string }> };
+    };
+  };
+}
+/** Lets tests name a field by its description instead of its position. */
+function byKey(schema: LlmRequest["response_format"]["json_schema"]["schema"], given = {}) {
+  const keys = Object.entries(schema.properties);
+  return Object.fromEntries(
+    Object.entries(given).map(([wanted, value]) => [
+      keys.find(([key, { description }]) => key === wanted || description?.includes(wanted))?.[0] ??
+        wanted,
+      value,
+    ]),
+  );
 }
 export class Fixture {
   readonly db: DB = openDb(":memory:");
@@ -76,18 +100,16 @@ export class Fixture {
   readonly pendingTasks = new Map<string, () => void>();
   private nextTaskId = 1;
   fail?: (url: URL, init: RequestInit) => Response | undefined;
-  jev: (state: string, question: JevQuestion) => Record<string, unknown> = (_state, question) =>
-    question.type === "noul"
-      ? { type: "noul", noul: 0.999 }
-      : {
-          type: "choice",
-          choice: Object.keys(question.criteria)[0],
-          confidence: 0.99,
-          probabilities: Object.fromEntries(
-            Object.keys(question.criteria).map((key, index) => [key, index ? 0 : 1]),
-          ),
-        };
-  completions: string[] = [JSON.stringify({ fields: [] })];
+  /** Answers one question of the decision model: how sure it is of yes, or of which option. */
+  jev: (question: JevQuestion) => number | [option: string, confidence?: number] = (question) => {
+    if (question.type === "choice") return [Object.keys(question.criteria)[0] ?? ""];
+    return question.instructions.startsWith("Does the tag") ? 0.01 : 0.99;
+  };
+  /** Answers of the language model by schema name. A string is sent as it is. */
+  llm: Record<string, (input: Record<string, unknown>) => unknown> = {
+    document_fields: () => ({}),
+    catalog_check: () => ({}),
+  };
   pageSize = 100;
   readonly request: typeof fetch = vi.fn(async (input, init = {}) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
@@ -96,20 +118,9 @@ export class Fixture {
     this.calls.push({ url, method, body });
     const failure = this.fail?.(url, init);
     if (failure) return failure;
-    if (url.host === "jev.test") {
-      const request = body as { state: string; questions: { result: JevQuestion } };
-      return respond({
-        model: "jev-latest",
-        answers: { result: this.jev(request.state, request.questions.result) },
-        usage: { input_tokens: 100, output_tokens: 10, cost: 0.01 },
-      });
-    }
-    if (url.host === "cloud.test" || url.host === "local.test") {
-      return respond({
-        choices: [{ message: { content: this.completions.shift() ?? "{}" } }],
-        usage: { prompt_tokens: 100, completion_tokens: 30 },
-      });
-    }
+    if (url.host === "jev.test") return respond(this.answerJev(body as JevRequest));
+    if (url.host === "cloud.test" || url.host === "local.test")
+      return respond(this.answerLlm(body as LlmRequest));
     if (url.host !== "paperless.test") throw new Error(`Unexpected mocked host ${url.host}`);
     const path = url.pathname.replace(/^\/api/, "");
     const list = (rows: unknown[]) => {
@@ -157,10 +168,15 @@ export class Fixture {
       });
       return respond({ result: "OK", task_id: taskId });
     }
+    if (path === "/documents/reprocess/") return respond({ result: "OK" });
     if (path === "/documents/") {
       let rows = [...this.docs.values()];
       const tags = url.searchParams.get("tags__id__all");
       if (tags) rows = rows.filter((doc) => doc.tags.includes(Number(tags)));
+      const start = url.searchParams.get("content__istartswith");
+      if (start) rows = rows.filter((doc) => doc.content.startsWith(start));
+      const ids = url.searchParams.get("id__in")?.split(",").map(Number);
+      if (ids) rows = rows.filter((doc) => ids.includes(doc.id));
       return list(rows);
     }
     const match = /^\/documents\/(\d+)\/(.*)$/.exec(path);
@@ -190,6 +206,43 @@ export class Fixture {
     }
     throw new Error(`Unexpected mock endpoint ${method} ${path}`);
   });
+  private answerJev({ questions }: JevRequest) {
+    const answer = (question: JevQuestion) => {
+      const given = this.jev(question);
+      return Array.isArray(given)
+        ? { type: "choice", choice: given[0], confidence: given[1] ?? 0.99 }
+        : { type: "noul", noul: given };
+    };
+    return {
+      model: "jev-latest",
+      answers: Object.fromEntries(
+        Object.entries(questions).map(([name, question]) => [name, answer(question)]),
+      ),
+      usage: { input_tokens: 100, output_tokens: 10, cost: 0.01 },
+    };
+  }
+  /** Fills every field the test does not mention with the answer "not in the document". */
+  private answerLlm({ messages, response_format }: LlmRequest) {
+    const { name, schema } = response_format.json_schema;
+    const given = this.llm[name]?.(JSON.parse(messages[1]?.content ?? "{}"));
+    const absent = (key: string) => {
+      if (key === "title") return null;
+      if (name === "catalog_check")
+        return { decision: "unclear", id: null, name: null, quote: null };
+      return { value: null, quote: null };
+    };
+    const content =
+      typeof given === "string"
+        ? given
+        : JSON.stringify({
+            ...Object.fromEntries(Object.keys(schema.properties).map((key) => [key, absent(key)])),
+            ...byKey(schema, given as Record<string, unknown>),
+          });
+    return {
+      choices: [{ finish_reason: "stop", message: { content } }],
+      usage: { prompt_tokens: 100, completion_tokens: 30 },
+    };
+  }
   readonly ctx: Context;
   constructor(edit?: (config: Config) => void) {
     const loaded = testConfig(edit);

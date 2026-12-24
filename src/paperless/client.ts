@@ -18,6 +18,7 @@ export const documentSchema = z
     tags: z.array(z.number().int()).default([]),
     custom_fields: z.array(customValueSchema).default([]),
     page_count: z.number().int().positive().nullable().optional(),
+    original_file_name: z.string().nullable().optional(),
   })
   .passthrough();
 export const entitySchema = z
@@ -27,6 +28,8 @@ export const entitySchema = z
     matching_algorithm: z.number().optional(),
     match: z.string().optional(),
     path: z.string().optional(),
+    is_inbox_tag: z.boolean().optional(),
+    document_count: z.number().int().optional(),
     data_type: z.string().optional(),
     extra_data: z
       .object({
@@ -140,6 +143,29 @@ export class PaperlessClient {
   }
   listDocuments(query: Record<string, string | number> = {}) {
     return this.all("/documents/", documentSchema, query);
+  }
+  /** Every document with just enough to list it. */
+  listOverview() {
+    return this.listDocuments({
+      page_size: 1000,
+      fields: "id,title,added,correspondent,document_type",
+    });
+  }
+  /** The beginning of the text is enough to see whether there is any. */
+  async listByIds(ids: number[]) {
+    const documents: PaperlessDocument[] = [];
+    for (let start = 0; start < ids.length; start += 100)
+      documents.push(
+        ...(await this.listDocuments({
+          id__in: ids.slice(start, start + 100).join(","),
+          truncate_content: "true",
+        })),
+      );
+    return documents;
+  }
+  /** Queues another OCR attempt. The answer does not say whether the attempt succeeds. */
+  async reprocess(id: number) {
+    await this.call("/documents/reprocess/", "POST", { documents: [id], remote_ocr: true });
   }
   async getDocument(id: number) {
     return documentSchema.parse(await this.call(`/documents/${id}/`));

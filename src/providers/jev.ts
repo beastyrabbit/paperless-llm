@@ -12,12 +12,7 @@ export const usageSchema = z
   .passthrough();
 const answerSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("noul"), noul: probability }),
-  z.object({
-    type: z.literal("choice"),
-    choice: z.string(),
-    confidence: probability,
-    probabilities: z.record(z.string(), probability),
-  }),
+  z.object({ type: z.literal("choice"), choice: z.string(), confidence: probability }),
 ]);
 const responseSchema = z.object({
   model: z.string(),
@@ -28,11 +23,32 @@ export type Usage = z.infer<typeof usageSchema>;
 export type JevQuestion =
   | { type: "choice"; instructions: string; criteria: Record<string, string> }
   | { type: "noul"; instructions: string };
-export interface Decision<T> {
-  value: T;
+/** A yes/no answer has the value "yes" or "no". */
+export interface Decision {
+  value: string;
   confidence: number;
-  usage: Usage;
 }
+/** The API accepts at most this many options for one choice. */
+export const MAX_OPTIONS = 255;
+
+function decision(
+  name: string,
+  question: JevQuestion,
+  answers: z.infer<typeof responseSchema>["answers"],
+): Decision {
+  const answer = answers[name];
+  if (answer?.type === "noul" && question.type === "noul")
+    return {
+      value: answer.noul >= 0.5 ? "yes" : "no",
+      confidence: Math.max(answer.noul, 1 - answer.noul),
+    };
+  if (answer?.type === "choice" && question.type === "choice") {
+    if (!(answer.choice in question.criteria)) throw new Error("Jev returned an unknown choice");
+    return { value: answer.choice, confidence: answer.confidence };
+  }
+  throw new Error("Jev answer does not match question");
+}
+
 export class JevClient {
   constructor(
     readonly config: Config["jev"],
@@ -43,12 +59,15 @@ export class JevClient {
   withAccounting(account: (usage: Usage) => void) {
     return new JevClient(this.config, this.key, this.request, account);
   }
-  async ask(state: string, question: JevQuestion) {
-    if (
-      question.type === "choice" &&
-      (Object.keys(question.criteria).length > 255 || !Object.keys(question.criteria).length)
-    ) {
-      throw new Error("Jev choice requires 1..255 options");
+  /** Asks everything about one text in a single request. The questions do not see each other. */
+  async decide(
+    state: string,
+    questions: Record<string, JevQuestion>,
+  ): Promise<Record<string, Decision>> {
+    for (const question of Object.values(questions)) {
+      const options = question.type === "choice" ? Object.keys(question.criteria).length : 1;
+      if (options < 1 || options > MAX_OPTIONS)
+        throw new Error(`Jev choice requires 1..${MAX_OPTIONS} options`);
     }
     const response = responseSchema.parse(
       await fetchJson(
@@ -57,39 +76,17 @@ export class JevClient {
         {
           method: "POST",
           headers: { Authorization: `Bearer ${this.key}`, "Content-Type": "application/json" },
-          body: JSON.stringify({
-            model: this.config.model,
-            state,
-            questions: { result: question },
-          }),
+          body: JSON.stringify({ model: this.config.model, state, questions }),
         },
         "Jev",
       ),
     );
     this.account(response.usage);
-    const answer = response.answers.result;
-    if (!answer || answer.type !== question.type || Object.keys(response.answers).length !== 1)
-      throw new Error("Jev answer does not match question");
-    if (
-      answer.type === "choice" &&
-      question.type === "choice" &&
-      !(answer.choice in question.criteria)
-    )
-      throw new Error("Jev returned an unknown choice");
-    return { answer, usage: response.usage };
-  }
-  async choice(
-    state: string,
-    instructions: string,
-    criteria: Record<string, string>,
-  ): Promise<Decision<string>> {
-    const { answer, usage } = await this.ask(state, { type: "choice", instructions, criteria });
-    if (answer.type !== "choice") throw new Error("Expected choice");
-    return { value: answer.choice, confidence: answer.confidence, usage };
-  }
-  async noul(state: string, instructions: string): Promise<Decision<boolean>> {
-    const { answer, usage } = await this.ask(state, { type: "noul", instructions });
-    if (answer.type !== "noul") throw new Error("Expected noul");
-    return { value: answer.noul >= 0.5, confidence: Math.max(answer.noul, 1 - answer.noul), usage };
+    return Object.fromEntries(
+      Object.entries(questions).map(([name, question]) => [
+        name,
+        decision(name, question, response.answers),
+      ]),
+    );
   }
 }

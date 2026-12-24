@@ -21,6 +21,10 @@ export class HttpError extends Error {
   get transient() {
     return this.status === 408 || this.status === 429 || this.status >= 500;
   }
+  /** The account or key of a provider is the problem, not the request. */
+  get account() {
+    return this.service !== "Paperless" && [401, 402, 403].includes(this.status);
+  }
 }
 
 export class NetworkError extends Error {
@@ -29,6 +33,11 @@ export class NetworkError extends Error {
   }
 }
 
+/** Whether each service answered last time, and since when that has been the case. */
+export const health = new Map<string, { ok: boolean; since: string }>();
+function noteHealth(service: string, ok: boolean) {
+  if (health.get(service)?.ok !== ok) health.set(service, { ok, since: now() });
+}
 export async function fetchJson(
   request: typeof fetch,
   url: string | URL,
@@ -44,8 +53,11 @@ export async function fetchJson(
       signal: init.signal ?? AbortSignal.timeout(timeoutMs),
     });
   } catch {
+    noteHealth(service, false);
     throw new NetworkError(service);
   }
+  // A rejected request still proves that the service is there. A rejected key does not help.
+  noteHealth(service, response.status < 500 && ![401, 402, 403].includes(response.status));
   if (!response.ok) {
     await response.body?.cancel();
     // Provider bodies can contain document text or credentials. Never persist them in errors.

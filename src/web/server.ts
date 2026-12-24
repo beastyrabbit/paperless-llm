@@ -1,39 +1,49 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { Hono, type Context as HttpContext } from "hono";
-import { type Child, Fragment, jsx } from "hono/jsx";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
-import { redactedConfig, type Secrets } from "../config/index.js";
-import { type Change, getJob, type Proposal as ProposalRow } from "../db/store.js";
+import type { Secrets } from "../config/index.js";
+import { type Change, enqueue, getJob } from "../db/store.js";
 import { legalResponse } from "../legal/render.js";
-import { approveReview, rejectReview, resolveProposal } from "../pipeline/apply.js";
+import {
+  acceptProposal,
+  approveReview,
+  chooseEntity,
+  heldChanges,
+  rejectProposal,
+  rejectReview,
+} from "../pipeline/apply.js";
+import {
+  currentBatch,
+  findDocuments,
+  startBackfill,
+  stopBackfill,
+  syncArchive,
+} from "../pipeline/archive.js";
 import type { Context } from "../pipeline/context.js";
+import { finishWithoutText } from "../pipeline/ocrQueue.js";
 import { retryJob } from "../pipeline/worker.js";
+import { health, id as newId } from "../util.js";
+import { serveAssets } from "./assets.js";
+import { guard } from "./guard.js";
 import {
-  docTitle,
-  filteredJobs,
-  type RunFilters,
+  finishedToday,
+  historyRows,
+  linkRuns,
+  ocrTrouble,
+  openWork,
   reviewData,
+  runningJobs,
   shellData,
-  stripData,
 } from "./model.js";
-import { ActivityPage, Run, Runs, Strip } from "./views/activity.js";
 import { Alert } from "./views/components.js";
-import { ConfigPage } from "./views/config.js";
-import { ResponseFragments } from "./views/fragments.js";
-import {
-  CandidateChoices,
-  Documents,
-  Proposal,
-  ReviewPage,
-  Slip,
-  Waiting,
-} from "./views/review.js";
+import { HistoryPage, isStanding } from "./views/history.js";
+import { Layout, type notices, type Page } from "./views/layout.js";
+import { OverviewPage } from "./views/overview.js";
+import { ReviewPage } from "./views/review.js";
+import { type ServiceState, SettingsPage } from "./views/settings.js";
 
 const positiveId = z.coerce.number().int().positive();
-const uuid = z.string().uuid();
-const isHtmx = (c: HttpContext) => c.req.header("HX-Request") === "true";
+const uuid = z.uuid();
 class ActionError extends Error {
   constructor(
     readonly status: ContentfulStatusCode,
@@ -42,314 +52,258 @@ class ActionError extends Error {
     super(message);
   }
 }
+type Notice = Extract<keyof typeof notices, string>;
+type Action = (c: HttpContext) => Promise<[path: string, notice: Notice]>;
+
+function services(ctx: Context, secrets: Secrets): ServiceState[] {
+  const { jev, llm } = ctx.config;
+  const trouble = ocrTrouble(ctx);
+  const local = llm.defaultProvider === "local";
+  const mistral = trouble && { ok: false, since: trouble.since };
+  return [
+    {
+      name: "Paperless",
+      task: "Archiv, Ziel aller Einträge",
+      model: "Paperless-ngx",
+      key: Boolean(secrets.paperlessToken),
+      health: health.get("Paperless"),
+    },
+    {
+      name: "Mistral OCR",
+      task: "liest jedes Dokument beim Import in Paperless",
+      model: "mistral-ocr-latest",
+      health: mistral,
+    },
+    {
+      name: "Auswahlmodell",
+      task: "wählt Typ, Absender, Tags, Speicherpfad und Auswahlfelder",
+      model: jev.model,
+      key: Boolean(secrets.jevApiKey),
+      health: health.get("Jev"),
+    },
+    {
+      name: "Lesemodell",
+      task: "prüft neue Namen, liest Titel, Datum und die übrigen Felder",
+      model: llm[llm.defaultProvider].model,
+      key: local || Boolean(secrets.llmApiKey),
+      health: health.get("LLM"),
+    },
+  ];
+}
+const pageOf = (path: string): Page => {
+  if (path.startsWith("/pruefen")) return "pruefen";
+  if (path.startsWith("/verlauf")) return "verlauf";
+  return path.startsWith("/einstellungen") ? "einstellungen" : "uebersicht";
+};
+function describe(error: unknown): { status: ContentfulStatusCode; message: string } {
+  if (error instanceof ActionError) return { status: error.status, message: error.message };
+  if (error instanceof z.ZodError)
+    return { status: 400, message: "Die Angaben waren unvollständig. Bitte wähle noch einmal." };
+  return {
+    status: 502,
+    message:
+      "Das hat nicht geklappt, vermutlich antwortet Paperless nicht. Ein Teil kann schon geschrieben sein. Der Dienst prüft das beim nächsten Speichern.",
+  };
+}
+
 export function createApp(ctx: Context, secrets: Secrets = {}) {
   const app = new Hono();
   let mutations: Promise<unknown> = Promise.resolve();
-  const serialize = <T>(action: () => Promise<T> | T): Promise<T> => {
+  /** One action at a time, so that two clicks cannot decide the same thing twice. */
+  const serialize = <T>(action: () => Promise<T>): Promise<T> => {
     const result = mutations.then(action);
     mutations = result.catch(() => {});
     return result;
   };
-  const proposal = (id: string) => {
-    const row = ctx.db.prepare("SELECT * FROM proposals WHERE id=?").get(uuid.parse(id)) as
-      | ProposalRow
-      | undefined;
-    if (!row)
-      throw new ActionError(404, "Proposal not found. Refresh the page to see current decisions.");
-    return row;
-  };
-  const fragments = async (c: HttpContext, children: Child, message: string) =>
-    ResponseFragments({
-      children,
-      message,
-      shell: shellData(ctx),
-      review: c.req.path.startsWith("/review/") ? await reviewData(ctx, false) : undefined,
-      strip: c.req.path.startsWith("/activity/") ? stripData(ctx) : undefined,
+  const act = (path: string, action: Action) =>
+    app.post(path, async (c) => {
+      const [target, notice] = await serialize(() => action(c));
+      return c.redirect(`${target}?meldung=${notice}`, 303);
     });
-  const finish = async (c: HttpContext, path: string, children: Child, message: string) =>
-    isHtmx(c) ? c.html(await fragments(c, children, message)) : c.redirect(path, 303);
-  const filters = (c: HttpContext): RunFilters => ({
-    status: z
-      .enum(["", "requested", "review", "queued", "running", "retry_wait", "failed", "done"])
-      .parse(c.req.query("status") ?? ""),
-    q: z
-      .string()
-      .max(200)
-      .parse(c.req.query("q") ?? ""),
-  });
-  const titles = (jobs: { doc_id: number }[]) =>
-    new Map(jobs.map((j) => [j.doc_id, docTitle(ctx, j.doc_id)]));
-  const actionFailure = async (c: HttpContext, message: string, status: ContentfulStatusCode) => {
-    const path = c.req.path;
-    const parts = path.split("/");
-    const id = parts.at(-2) ?? "";
-    let child: Child = Alert({ children: message });
-    try {
-      if (path.startsWith("/review/names/")) {
-        child = Proposal({
-          proposal: proposal(id),
-          data: await reviewData(ctx, false),
-          open: path.endsWith("/map"),
-          error: message,
-        });
-      } else if (path.startsWith("/review/documents/")) {
-        child = Slip({
-          docId: positiveId.parse(id),
-          data: await reviewData(ctx, false),
-          error: message,
-        });
-      } else if (path.startsWith("/activity/runs/")) {
-        const job = getJob(ctx.db, uuid.parse(id));
-        if (job)
-          child = Run({
-            job,
-            title: docTitle(ctx, job.doc_id),
-            externalUrl: shellData(ctx).externalUrl,
-            error: message,
-          });
-      }
-    } catch {
-      /* Malformed or removed targets still receive an escaped error. */
-    }
-    return c.html(child, status);
+  const html = (c: HttpContext, page: unknown) => c.html(`<!doctype html>${page}`);
+  const notice = (c: HttpContext) => c.req.query("meldung");
+  const job = (c: HttpContext) => {
+    const found = getJob(ctx.db, uuid.parse(c.req.param("id")));
+    if (!found) throw new ActionError(404, "Diesen Lauf gibt es nicht mehr.");
+    return found;
   };
-  app.use("*", async (c, next) => {
-    c.header("X-Content-Type-Options", "nosniff");
-    c.header("Referrer-Policy", "same-origin");
-    c.header("Cache-Control", "no-store");
-    c.header("Vary", "HX-Request");
-    const target = new URL(c.req.url);
-    const host = c.req.header("host") ?? target.host;
-    if (!(c.req.method === "GET" && c.req.path === "/health")) {
-      let hostname: string;
-      try {
-        const parsed = new URL(`http://${host}`);
-        if (parsed.host.toLowerCase() !== host.toLowerCase()) throw new Error("Invalid Host");
-        hostname = parsed.hostname.toLowerCase();
-      } catch {
-        return actionFailure(c, "Host is not allowed.", 403);
-      }
-      const allowed = ctx.config.server.allowedHosts.map((entry) => entry.toLowerCase());
-      const loopback = ["localhost", "127.0.0.1", "[::1]"];
-      const hostAllowed = allowed.length
-        ? allowed.includes(host.toLowerCase()) || allowed.includes(hostname)
-        : loopback.includes(hostname);
-      if (!hostAllowed) return actionFailure(c, "Host is not allowed.", 403);
-    }
-    if (c.req.method === "POST") {
-      const origin = c.req.header("origin"),
-        referer = c.req.header("referer");
-      target.host = host;
-      const protocol = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim();
-      if (protocol === "https" || protocol === "http") target.protocol = `${protocol}:`;
-      let sameOrigin = origin === target.origin;
-      if (!origin && referer) {
-        try {
-          sameOrigin = new URL(referer).origin === target.origin;
-        } catch {
-          sameOrigin = false;
-        }
-      }
-      if (!sameOrigin || c.req.header("sec-fetch-site") === "cross-site")
-        return actionFailure(
-          c,
-          "Same-origin request required. Reload this page before submitting again.",
-          403,
-        );
-    }
-    await next();
+
+  app.use("*", guard(ctx.config.server));
+  app.notFound((c) => c.text("Not found", 404));
+  app.onError((error, c) => {
+    const { status, message } = describe(error);
+    const page = pageOf(c.req.path);
+    return c.html(
+      `<!doctype html>${Layout({
+        title: "Nicht gespeichert",
+        active: page,
+        lede: "Es wurde nichts verworfen.",
+        shell: shellData(ctx),
+        children: Alert({ title: "Das ging nicht", children: message }),
+      })}`,
+      status,
+    );
   });
-  app.onError((error, c) =>
-    actionFailure(
-      c,
-      error instanceof z.ZodError
-        ? "Invalid action input. Check the selected values and try again."
-        : error instanceof ActionError
-          ? error.message
-          : "Action failed. A remote write may already have happened. Inspect the current document and journal before retrying.",
-      error instanceof z.ZodError ? 400 : error instanceof ActionError ? error.status : 409,
-    ),
-  );
   app.get("/health", (c) => {
     ctx.db.prepare("SELECT 1").get();
     return c.json({ status: "ok" });
   });
-  const version = () => ({
-    version: process.env.APP_VERSION ?? "0.1.0",
-    revision: process.env.APP_REVISION ?? "dev",
-  });
-  app.get("/version", (c) => c.json(version()));
-  app.get("/api/version", (c) => c.json(version()));
+  for (const path of ["/version", "/api/version"])
+    app.get(path, (c) =>
+      c.json({
+        version: process.env.APP_VERSION ?? "0.1.0",
+        revision: process.env.APP_REVISION ?? "dev",
+      }),
+    );
   app.get("/privacy", () => legalResponse("en", "privacy"));
   app.get("/datenschutz", () => legalResponse("de", "privacy"));
   app.get("/impressum", () => legalResponse("de", "notice"));
   app.get("/legal-notice", () => legalResponse("en", "notice"));
-  const assets = new Map<string, { file: URL | string; type: string }>([
-    [
-      "/assets/styles.css",
-      { file: new URL("./public/styles.css", import.meta.url), type: "text/css; charset=utf-8" },
-    ],
-    [
-      "/assets/htmx.min.js",
-      {
-        file: existsSync(new URL("./public/htmx.min.js", import.meta.url))
-          ? new URL("./public/htmx.min.js", import.meta.url)
-          : createRequire(import.meta.url).resolve("htmx.org/dist/htmx.min.js"),
-        type: "text/javascript; charset=utf-8",
-      },
-    ],
-    ...readdirSync(new URL("./public/fonts/", import.meta.url))
-      .filter((f) => f.endsWith(".woff2"))
-      .map(
-        (f) =>
-          [
-            `/assets/fonts/${f}`,
-            { file: new URL(`./public/fonts/${f}`, import.meta.url), type: "font/woff2" },
-          ] as const,
-      ),
-  ]);
-  for (const [path, asset] of assets)
-    app.get(path, (c) => {
-      c.header("Content-Type", asset.type);
-      c.header(
-        "Cache-Control",
-        asset.type === "font/woff2"
-          ? "public, max-age=86400"
-          : "public, max-age=0, must-revalidate",
-      );
-      return c.body(new Uint8Array(readFileSync(asset.file)));
+  serveAssets(app);
+
+  app.get("/", async (c) => {
+    let unavailable = false;
+    await syncArchive(ctx).catch(() => {
+      unavailable = true;
     });
-  app.get("/", async (c) =>
-    c.html("<!doctype html>" + ReviewPage({ data: await reviewData(ctx) })),
+    const recent = findDocuments(ctx, { standing: "fertig", limit: 5 });
+    const [active] = runningJobs(ctx);
+    const running = findDocuments(ctx, { query: String(active?.doc_id ?? "keins"), limit: 1 });
+    return html(
+      c,
+      OverviewPage({
+        notice: notice(c),
+        data: {
+          shell: shellData(ctx, unavailable),
+          work: openWork(ctx),
+          batch: currentBatch(ctx),
+          running: active && historyRows(ctx, running)[0],
+          recent: historyRows(ctx, recent),
+          link: linkRuns(ctx, 1)[0],
+          links: ctx.config.documentLinks,
+          trouble: ocrTrouble(ctx),
+          services: services(ctx, secrets),
+          polling: ctx.config.polling.enabled,
+        },
+      }),
+    );
+  });
+  app.get("/pruefen", async (c) =>
+    html(c, ReviewPage({ data: await reviewData(ctx), notice: notice(c) })),
   );
-  for (const path of ["/activity", "/activity/runs"])
-    app.get(path, (c) => {
-      const selected = filters(c),
-        jobs = filteredJobs(ctx, selected),
-        shell = shellData(ctx),
-        props = { jobs, filters: selected, titles: titles(jobs), shell, strip: stripData(ctx) };
-      return c.html(
-        isHtmx(c)
-          ? Runs({ ...props, externalUrl: shell.externalUrl })
-          : "<!doctype html>" + ActivityPage(props),
-      );
-    });
-  app.get("/activity/strip", (c) => c.html(Strip({ data: stripData(ctx) })));
-  app.get("/config", (c) =>
-    c.html(
-      "<!doctype html>" +
-        ConfigPage({
-          config: ctx.config,
-          credentials: redactedConfig(ctx.config, secrets).credentials,
-          configHash: ctx.configHash,
+  app.get("/verlauf", (c) => {
+    const standing = c.req.query("stand") ?? "";
+    const filter = {
+      standing: isStanding(standing) ? standing : undefined,
+      query: (c.req.query("q") ?? "").slice(0, 200),
+      limit: z.coerce.number().int().min(1).max(5000).catch(50).parse(c.req.query("anzahl")),
+    };
+    return html(
+      c,
+      HistoryPage({
+        notice: notice(c),
+        data: {
           shell: shellData(ctx),
-        }),
-    ),
-  );
-  for (const suffix of ["", "/map", "/candidates"])
-    app.get(`/review/names/:id${suffix}`, async (c) => {
-      const p = proposal(c.req.param("id")),
-        data = await reviewData(ctx),
-        query = (c.req.query("q") ?? "").slice(0, 200);
-      let entities = await ctx.paperless.listEntities(p.entity_kind);
-      entities = entities
-        .filter((e) => e.name.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
-        .slice(0, 50);
-      if (suffix === "/candidates" && isHtmx(c)) return c.html(CandidateChoices({ entities }));
-      return c.html(
-        isHtmx(c)
-          ? Proposal({ proposal: p, data, open: suffix !== "", entities, query })
-          : "<!doctype html>" +
-              ReviewPage({ data, openId: suffix ? p.id : undefined, entities, query }),
+          rows: historyRows(ctx, findDocuments(ctx, filter)),
+          runs: linkRuns(ctx, 5),
+          today: finishedToday(ctx),
+          filter,
+        },
+      }),
+    );
+  });
+  app.get("/einstellungen", async (c) => {
+    const catalog = await ctx.paperless.catalog().catch(() => undefined);
+    return html(
+      c,
+      SettingsPage({
+        config: ctx.config,
+        catalog,
+        shell: shellData(ctx, !catalog),
+        services: services(ctx, secrets),
+      }),
+    );
+  });
+
+  act("/pruefen/namen/:id", async (c) => {
+    const form = await c.req.formData();
+    const id = uuid.parse(c.req.param("id"));
+    const choice = z.string().min(1).parse(form.get("wahl"));
+    const status = ctx.db.prepare("SELECT status FROM proposals WHERE id=?").pluck().get(id);
+    if (status !== "pending")
+      throw new ActionError(409, "Über diesen Namen ist schon entschieden worden.");
+    if (choice === "leer") await rejectProposal(ctx, id);
+    else {
+      const picked = choice === "anderer" ? form.get("eintrag") : choice;
+      await acceptProposal(ctx, id, choice === "neu" ? undefined : positiveId.parse(picked));
+    }
+    return ["/pruefen", "gespeichert"];
+  });
+  act("/pruefen/dokumente/:id", async (c) => {
+    const docId = positiveId.parse(c.req.param("id"));
+    const form = await c.req.formData();
+    const held = heldChanges(ctx, docId);
+    const chosen = (choice: string) =>
+      held.filter(({ id }) => form.get(`wahl-${id}`) === choice).map(({ id }) => id);
+    const accepted = chosen("uebernehmen");
+    const rejected = chosen("verwerfen");
+    if (!accepted.length && !rejected.length)
+      throw new ActionError(
+        400,
+        "Du hast noch nichts entschieden. Wähle bei mindestens einem Feld.",
       );
-    });
-  const nameAction = (action: "approve" | "reject" | "map") => async (c: HttpContext) =>
-    serialize(async () => {
-      const p = proposal(c.req.param("id") ?? ""),
-        form = await c.req.formData();
-      const affected = (
-        ctx.db
-          .prepare("SELECT DISTINCT doc_id FROM changes WHERE proposal_id=? AND status='staged'")
-          .all(p.id) as { doc_id: number }[]
-      ).map((r) => r.doc_id);
-      await resolveProposal(
-        ctx,
-        p.id,
-        action,
-        action === "map" ? positiveId.parse(form.get("entityId")) : undefined,
-      );
-      if (action === "reject") for (const docId of affected) await approveReview(ctx, docId, []);
-      const data = await reviewData(ctx),
-        updated = proposal(p.id);
-      return finish(
-        c,
-        "/",
-        jsx(
-          Fragment,
-          null,
-          Proposal({
-            proposal: updated,
-            data,
-            result: action === "reject" ? "Rejected" : action === "map" ? "Mapped" : "Created",
-          }),
-          Documents({ data, oob: true }),
-          Waiting({ data, oob: true }),
-        ),
-        `${action === "reject" ? "Rejected" : action === "map" ? "Mapped" : "Created"} the proposed ${p.entity_kind.replace("_", " ")}. Waiting documents were checked.`,
-      );
-    });
-  for (const action of ["approve", "reject", "map"] as const)
-    app.post(`/review/names/:id/${action}`, nameAction(action));
-  const reviewAction = (action: "approve" | "reject") => async (c: HttpContext) =>
-    serialize(async () => {
-      const docId = positiveId.parse(c.req.param("id"));
-      const held = ctx.db
-        .prepare("SELECT * FROM changes WHERE doc_id=? AND status IN ('staged','failed')")
-        .all(docId) as Change[];
-      if (!held.length)
-        throw new ActionError(404, "No held changes found. Refresh the review queue.");
-      let message: string, result: string;
-      if (action === "reject") {
-        await rejectReview(ctx, docId);
-        result = "Rejected";
-        message = `Rejected staged changes for document ${docId}. Existing values were kept.`;
-      } else {
-        let selected: string[] | undefined;
-        if (c.req.query("all") !== "1" && held.length > 1) {
-          const form = await c.req.formData();
-          selected = z.array(uuid).min(1).parse(form.getAll("changeIds"));
-          if (selected.some((id) => !held.some((c) => c.id === id && c.status === "staged")))
-            throw new ActionError(400, "Select staged fields from this document only.");
-        }
-        const outcome = await approveReview(ctx, docId, selected);
-        result = outcome.conflicts.length ? "Partly approved" : "Approved";
-        message = `Approved ${outcome.applied} fields for document ${docId}.`;
-        if (outcome.conflicts.length)
-          throw new ActionError(
-            409,
-            `${message} Other fields remain held because their values or dependencies could not be verified. Inspect the document before trying again.`,
-          );
-      }
-      return finish(c, "/", Slip({ docId, data: await reviewData(ctx), result }), message);
-    });
-  for (const action of ["approve", "reject"] as const)
-    app.post(`/review/documents/:id/${action}`, reviewAction(action));
-  app.post("/activity/runs/:id/retry", async (c) =>
-    serialize(async () => {
-      const jobId = uuid.parse(c.req.param("id"));
-      if (!getJob(ctx.db, jobId)) throw new ActionError(404, "Job not found.");
-      retryJob(ctx, jobId);
-      const job = getJob(ctx.db, jobId);
-      if (!job) throw new ActionError(404, "Job not found.");
-      return finish(
-        c,
-        "/activity",
-        Run({ job, title: docTitle(ctx, job.doc_id), externalUrl: shellData(ctx).externalUrl }),
-        job.stage === "links"
-          ? "Queued a retry of the document link run."
-          : `Queued a retry for document ${job.doc_id}.`,
-      );
-    }),
-  );
+    for (const change of held.filter(({ id }) => accepted.includes(id))) {
+      const picked = form.get(`eintrag-${change.id}`);
+      if (picked) await chooseEntity(ctx, change, positiveId.parse(picked));
+    }
+    if (rejected.length) await rejectReview(ctx, docId, rejected);
+    if (!accepted.length) return ["/pruefen", "gespeichert"];
+    const { conflicts } = await approveReview(ctx, docId, accepted);
+    return ["/pruefen", conflicts.length ? "teilweise" : "gespeichert"];
+  });
+  act("/pruefen/verknuepfungen/:id", async (c) => {
+    const id = uuid.parse(c.req.param("id"));
+    const choice = z.enum(["ja", "nein"]).parse((await c.req.formData()).get("wahl"));
+    const change = ctx.db
+      .prepare("SELECT * FROM changes WHERE id=? AND status='staged' AND field_name LIKE 'link:%'")
+      .get(id) as Change | undefined;
+    if (!change) throw new ActionError(409, "Über dieses Paar ist schon entschieden worden.");
+    if (choice === "nein") await rejectReview(ctx, Number(change.doc_id), [id]);
+    else await approveReview(ctx, Number(change.doc_id), [id]);
+    return ["/pruefen", "gespeichert"];
+  });
+  act("/verlauf/:id/erneut", async (c) => {
+    const found = job(c);
+    if (!["failed", "retry_wait"].includes(found.state))
+      throw new ActionError(409, "Dieser Lauf braucht keinen neuen Versuch.");
+    retryJob(ctx, found.id);
+    return ["/verlauf", "versuch"];
+  });
+  act("/verlauf/:id/ohne-text", async (c) => {
+    const found = job(c);
+    if (found.stage !== "ocr" || found.state !== "failed")
+      throw new ActionError(409, "Dieses Dokument wartet nicht auf eine Entscheidung.");
+    finishWithoutText(ctx, found);
+    return ["/verlauf", "abgeschlossen"];
+  });
+  act("/altbestand/starten", async (c) => {
+    const size = positiveId.max(100_000).parse((await c.req.formData()).get("anzahl"));
+    if ((currentBatch(ctx)?.open ?? 0) > 0)
+      throw new ActionError(409, "Es läuft schon ein Stapel.");
+    startBackfill(ctx, size);
+    return ["/", "stapel"];
+  });
+  act("/altbestand/anhalten", async () => {
+    stopBackfill(ctx);
+    return ["/", "gestoppt"];
+  });
+  act("/verknuepfung/lauf", async () => {
+    if (!ctx.config.documentLinks.enabled)
+      throw new ActionError(409, "Die Verknüpfung ist in der Konfiguration ausgeschaltet.");
+    const [last] = linkRuns(ctx, 1);
+    if (!last || !["queued", "running"].includes(last.job.state))
+      enqueue(ctx.db, 0, "links", `links:${newId()}`, ctx.configHash);
+    return ["/", "lauf"];
+  });
   return app;
 }
