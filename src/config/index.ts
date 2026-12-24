@@ -41,7 +41,9 @@ function dropRetiredKeys(value: unknown) {
   drop(raw, "documentTypes", "documentTypes");
   drop(raw, "stagingMode", "stagingMode");
   drop(raw, "ocr", "ocr");
-  // Its URL, model and thresholds belong to another model. `decision` has replaced it.
+  // Documents must not go to another provider only because of an upgrade.
+  if (raw?.jev && !raw.decision)
+    throw new Error("jev is no longer supported; configure decision with its url and model");
   drop(raw, "jev", "jev");
   drop(raw?.polling, "maxAttempts", "polling.maxAttempts");
   return { raw, retired };
@@ -61,7 +63,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     );
   const secrets: Secrets = {
     paperlessToken: env.PAPERLESS_TOKEN,
-    decisionApiKey: env.DECISION_API_KEY || env.JEV_API_KEY,
+    decisionApiKey: env.DECISION_API_KEY,
     llmApiKey: env.LLM_API_KEY,
     localLlmApiKey: env.LOCAL_LLM_API_KEY,
   };

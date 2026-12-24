@@ -73,6 +73,13 @@ describe("configuration", () => {
     warn.mockRestore();
     expect(() => parseConfig({ ...raw, stagingMode: "document" })).toThrow("stagingMode");
     expect(() => parseConfig({ ...raw, documentTypes: { Invoice: {} } })).toThrow("move the field");
+    expect(() => parseConfig({ ...legacy, decision: undefined })).toThrow("configure decision");
+  });
+  it("never uses the key of the former provider", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");
+    writeFileSync(path, readFileSync("config.example.yaml"));
+    const env = { PAPERLESS_LLM_CONFIG: path, PAPERLESS_TOKEN: "fixture", JEV_API_KEY: "former" };
+    expect(loadConfig(env).secrets.decisionApiKey).toBeUndefined();
   });
   it("loads secrets only from env and never exposes their values", () => {
     const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");

@@ -133,11 +133,12 @@ Mistral.
   now. Move descriptions and restrictions to `fields`.
 - `stagingMode: document` stops startup, because ignoring it would write fields that
   used to wait for review.
-- `jev` is replaced by `decision` and ignored with a startup warning. Its thresholds
-  do not carry over to another model. Set `DECISION_API_KEY` to an OpenRouter key. If it
-  is missing, `JEV_API_KEY` is still read.
-- `ocr`, `stagingMode: dependency_aware` and `polling.maxAttempts` are ignored with the
-  same warning for one release. Remove them after the new version runs, not before:
+- `jev` without `decision` stops startup, because documents would go to another
+  provider. Add `decision` as in `config.example.yaml` and set `DECISION_API_KEY` to an
+  OpenRouter key. `JEV_API_KEY` is no longer read, and the old thresholds do not carry
+  over.
+- `ocr`, `stagingMode: dependency_aware` and `polling.maxAttempts` are ignored with a
+  startup warning for one release. Remove them after the new version runs, not before:
   1.0.0 requires `ocr`.
 - The new version does not start while 1.0.0 still has documents waiting for OCR. Let
   1.0.0 finish them first. Nothing is changed until then.
