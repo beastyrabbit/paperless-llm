@@ -49,7 +49,7 @@ function stepOf(job: Job | undefined, doc: ArchiveDocument): number {
 }
 export function historyRows(ctx: Context, documents: ArchiveDocument[]): HistoryRow[] {
   const applied = ctx.db.prepare(
-    "SELECT * FROM changes WHERE doc_id=? AND status='applied' ORDER BY applied_at,rowid",
+    "SELECT * FROM changes WHERE doc_id=? AND status='applied' AND json_extract(check_results_json,'$.found') IS NULL ORDER BY applied_at,rowid",
   );
   return documents.map((doc) => {
     const jobId = doc.job_is_ocr ? doc.ocr_job : doc.metadata_job;

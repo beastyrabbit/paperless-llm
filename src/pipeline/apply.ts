@@ -1,5 +1,5 @@
 import { type Change, recordChange } from "../db/store.js";
-import type { DocumentPatch, PaperlessDocument } from "../paperless/client.js";
+import type { Catalog, DocumentPatch, PaperlessDocument } from "../paperless/client.js";
 import { equal, json, now, parseJson } from "../util.js";
 import type { Candidate, Context } from "./context.js";
 
@@ -41,20 +41,49 @@ export function isImportDefault(doc: PaperlessDocument, field: string, current: 
   const dot = file.lastIndexOf(".");
   return field === "title" && current === (dot > 0 ? file.slice(0, dot) : file).slice(0, 128);
 }
+const lastKnown = (ctx: Context, docId: number, field: string) =>
+  ctx.db
+    .prepare(
+      "SELECT * FROM changes WHERE doc_id=? AND field_name=? AND status='applied' AND verified_at IS NOT NULL ORDER BY applied_at DESC, rowid DESC LIMIT 1",
+    )
+    .get(docId, field) as Change | undefined;
 /**
- * True if someone changed or removed a value after this service had written it. That is the last
- * word. What was there before the service first looked at the document may be corrected.
+ * Remembers what every field holds before the service first works on a document. Any other value
+ * that shows up later, and any that disappears, was a person.
+ */
+export function rememberValues(ctx: Context, doc: PaperlessDocument, catalog: Catalog) {
+  const plain = ["title", "created", "document_type", "correspondent", "storage_path"];
+  const fields: Pick<Candidate, "field" | "checks">[] = [
+    ...plain.map((field) => ({ field })),
+    ...catalog.custom_fields
+      .filter(({ data_type }) => data_type !== "documentlink")
+      .map(({ id, name }) => ({ field: `custom:${name}`, checks: { customFieldId: id } })),
+    ...catalog.tags
+      .filter(({ id }) => doc.tags.includes(id))
+      .map(({ id, name }) => ({ field: `tag:${name}`, checks: { tagId: id } })),
+  ];
+  ctx.db.transaction(() => {
+    for (const { field, checks } of fields) {
+      if (lastKnown(ctx, doc.id, field)) continue;
+      const value = fieldValue(doc, field, checks);
+      const change = { docId: doc.id, field, original: value, proposed: value };
+      const changeId = recordChange(ctx.db, { ...change, checks: { ...checks, found: true } });
+      ctx.db
+        .prepare("UPDATE changes SET status='applied',applied_at=?,verified_at=? WHERE id=?")
+        .run(now(), now(), changeId);
+    }
+  })();
+}
+/**
+ * True if someone changed or removed a value after the service had seen or written it. That is
+ * the last word. What was there before may be corrected.
  */
 export function humanOwned(
   ctx: Context,
   doc: PaperlessDocument,
   { field, checks }: Pick<Candidate, "field" | "checks">,
 ) {
-  const last = ctx.db
-    .prepare(
-      "SELECT * FROM changes WHERE doc_id=? AND field_name=? AND status='applied' AND verified_at IS NOT NULL ORDER BY applied_at DESC, rowid DESC LIMIT 1",
-    )
-    .get(doc.id, field) as Change | undefined;
+  const last = lastKnown(ctx, doc.id, field);
   // Fields are asked about by name alone as well, so the ids come from the record.
   return (
     last !== undefined && !equal(fieldValue(doc, field, checks ?? checksOf(last)), proposedOf(last))

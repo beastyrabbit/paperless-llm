@@ -216,7 +216,7 @@ describe("old documents", () => {
     expect((await post("/dokumente/2/bearbeiten")).status).toBe(303);
     expect(jobs()).toHaveLength(2);
   });
-  it("get their text back when a person gives up on Mistral", async () => {
+  it("get their text back when Mistral cannot read them, and the batch goes on", async () => {
     oldArchive(1);
     doc().content = "Alter Text";
     await syncArchive(fixture.ctx);
@@ -225,14 +225,11 @@ describe("old documents", () => {
     await worker.tick();
     doc().content = "[OCR blocked: Mistral answered HTTP 422]";
     await worker.tick();
-    updateJob(fixture.db, jobs("ocr")[0]?.id ?? "", { lease_expires_at: "2020-01-01" });
-    await worker.tick();
-    expect((await page("/verlauf")).html).toContain("Alten Text behalten");
-    const [job] = jobs("ocr");
-    expect((await post(`/verlauf/${job?.id}/ohne-text`)).status).toBe(303);
     expect(doc().content).toBe("Alter Text");
-    expect(countStandings(fixture.ctx)).toMatchObject({ fertig: 1 });
+    expect((await page("/verlauf")).html).toContain("Mistral kann diese Datei nicht lesen");
+    expect(currentBatch(fixture.ctx)).toMatchObject({ open: 0 });
     await worker.tick();
+    expect(countStandings(fixture.ctx)).toMatchObject({ fehler: 1 });
     expect(fixture.providerCalls("decision.test")).toHaveLength(0);
   });
 });
@@ -277,7 +274,6 @@ describe("history", () => {
     expect((await post(`/verlauf/${failed?.id}/erneut`)).status).toBe(303);
     expect(getJob(fixture.db, failed?.id ?? "")?.state).toBe("queued");
     expect((await post(`/verlauf/${failed?.id}/erneut`)).status).toBe(409);
-    expect((await post(`/verlauf/${failed?.id}/ohne-text`)).status).toBe(409);
     expect((await post("/verlauf/nope/erneut")).status).toBe(400);
   });
   it("puts values and errors into words", () => {

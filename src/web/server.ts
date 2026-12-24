@@ -12,7 +12,6 @@ import {
   syncArchive,
 } from "../pipeline/archive.js";
 import type { Context } from "../pipeline/context.js";
-import { giveUpReading } from "../pipeline/ocrQueue.js";
 import { retryJob } from "../pipeline/worker.js";
 import { health, id as newId } from "../util.js";
 import { serveAssets } from "./assets.js";
@@ -217,13 +216,6 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
       throw new ActionError(409, "Dieser Lauf braucht keinen neuen Versuch.");
     retryJob(ctx, found.id);
     return ["/verlauf", "versuch"];
-  });
-  act("/verlauf/:id/ohne-text", async (c) => {
-    const found = job(c);
-    if (found.stage !== "ocr" || found.state !== "failed")
-      throw new ActionError(409, "Dieses Dokument wartet nicht auf eine Entscheidung.");
-    await giveUpReading(ctx, found.doc_id);
-    return ["/verlauf", "abgeschlossen"];
   });
   act("/altbestand/starten", async (c) => {
     const size = positiveId.max(100_000).parse((await c.req.formData()).get("anzahl"));

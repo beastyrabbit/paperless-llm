@@ -28,10 +28,9 @@ This service looks for the markers, asks Paperless once an hour to read the
 document again, and starts the fields when the text is there.
 
 A document in which Mistral finds no text, for example a photo, is finished without
-fields. Only one case needs you: reading is blocked, because the file is unusable or
-because five attempts broke off and may have been charged. See the
-[plugin documentation](../../ocr-plugin/README.md#documents-without-text). "Alten Text
-behalten" ends the wait.
+fields. A document Mistral cannot read, because the file is unusable or because five
+attempts broke off, is listed as failed in `/verlauf`. "Jetzt versuchen" reads it again.
+See the [plugin documentation](../../ocr-plugin/README.md#documents-without-text).
 
 ## Old documents
 
@@ -45,7 +44,9 @@ and asks Paperless to reprocess the document. At most ten documents wait at a ti
 the archive stays searchable. New documents always go first. The page budget of the
 plugin (`PAPERLESS_MISTRAL_PAGES_PER_DAY`) limits how many documents a day are read.
 
-Files Mistral does not read, such as e-mails, keep their text.
+A document Mistral finds no text in or cannot read gets its old text back, but no field
+is filled from it. Files Mistral does not read, such as e-mails, keep their text and are
+processed with it. So are documents that Mistral has already read for version 1.0.0.
 
 ## Models
 
@@ -82,7 +83,8 @@ tags:
   `owner.names`, so that the recipient is never taken for the sender.
 - **Existing values:** values from before the first run may be wrong and are corrected.
   The stronger model decides. Only the title is up to the normal model, which keeps a
-  good one. A value you change afterwards always stays, also if you remove it.
+  good one. Tags, storage path, select and yes/no fields that are set stay as they are. A
+  value you change afterwards always stays, also if you remove it.
 - **Tags:** only existing tags are added. None are removed.
 - **Storage path:** chosen from the existing paths. Paths are never created.
 - **Custom fields:** all kinds except document links, which have their own job. A

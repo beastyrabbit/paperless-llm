@@ -35,9 +35,13 @@ const noType = (original: Fixture["decide"]) => (question: DecisionQuestion) =>
   question.instructions.startsWith("What type") ? ([NONE] as [string]) : original(question);
 const written = () =>
   Object.fromEntries(
-    (fixture.db.prepare("SELECT * FROM changes WHERE status='applied'").all() as Change[]).map(
-      (row) => [row.field_name, JSON.parse(row.proposed_value_json ?? "null")],
-    ),
+    (
+      fixture.db
+        .prepare(
+          "SELECT * FROM changes WHERE status='applied' AND check_results_json NOT LIKE '%found%'",
+        )
+        .all() as Change[]
+    ).map((row) => [row.field_name, JSON.parse(row.proposed_value_json ?? "null")]),
   );
 
 describe("one document", () => {
@@ -68,11 +72,12 @@ describe("one document", () => {
   });
   it("creates a missing type and sender by itself", async () => {
     setup();
+    doc().content = `Neue Firma\n${doc().content}`;
     fixture.decide = noType(fixture.decide);
     fixture.llm.document_type = () => ({ decision: "new", id: null, name: "Lieferschein" });
     fixture.sender = () => [
       ["search_senders", { query: "Neue Firma" }],
-      ["answer", { decision: "new", id: null, name: "Neue Firma", quote: "Acme GmbH" }],
+      ["answer", { decision: "new", id: null, name: "Neue Firma", quote: "Neue Firma" }],
     ];
     await worker.tick();
     const type = fixture.catalog.document_types.find(({ name }) => name === "Lieferschein");
@@ -126,6 +131,36 @@ describe("one document", () => {
     await worker.tick();
     expect(doc()).toMatchObject({ correspondent: 42, document_type: 43 });
     expect(fixture.asked("sender")).toHaveLength(0);
+  });
+  it("never brings back a value that was right and that a person removed", async () => {
+    setup({ correspondent: 1, document_type: 2 });
+    await worker.tick();
+    expect(written()).not.toHaveProperty("correspondent");
+    Object.assign(doc(), { correspondent: null, document_type: null, tags: [10] });
+    await worker.tick();
+    expect(jobs().at(-1)?.state).toBe("done");
+    expect(doc()).toMatchObject({ correspondent: null, document_type: null });
+  });
+  it("keeps what a person sets while a run waits for Paperless", async () => {
+    setup();
+    fixture.fail = (_url, init) => (init.method === "PATCH" ? respond({}, 503) : undefined);
+    await worker.tick();
+    fixture.fail = undefined;
+    Object.assign(doc(), { correspondent: 42, document_type: 43 });
+    runNow(jobs()[0]);
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(doc()).toMatchObject({ correspondent: 42, document_type: 43 });
+  });
+  it("leaves choices alone that have been made, and those of a former type", async () => {
+    setup({ document_type: 3, custom_fields: [{ field: 104, value: false }] });
+    fixture.catalog.document_types.push({ id: 3, name: "Letter" });
+    fixture.ctx.config.fields.category = { documentTypes: ["Letter"], ignore: false };
+    fixture.llm.document_type = () => ({ decision: "existing", id: 2, name: null });
+    await worker.tick();
+    expect(doc().document_type).toBe(2);
+    expect(doc().custom_fields).toContainEqual({ field: 104, value: false });
+    expect(doc().custom_fields.some(({ field }) => field === 105)).toBe(false);
   });
   it("asks for choice fields of a type that the first request did not know", async () => {
     setup();
@@ -184,6 +219,23 @@ describe("outages and retries", () => {
       fixture.catalog.document_types.filter(({ name }) => name === "Lieferschein"),
     ).toHaveLength(1);
     expect(fixture.asked("document_type")).toHaveLength(1);
+  });
+  it("searches a sender once while the stronger model is down", async () => {
+    setup();
+    fixture.sender = () => [
+      ["search_senders", { query: "x" }],
+      ["answer", { decision: "unclear", id: null, name: null, quote: null }],
+    ];
+    fixture.fail = (url) =>
+      url.host === "cloud.test" &&
+      (fixture.calls.at(-1)?.body as { model: string }).model === "fixture-check"
+        ? respond({}, 503)
+        : undefined;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await worker.tick();
+      runNow(jobs()[0]);
+    }
+    expect(fixture.asked("sender").filter(({ model }) => model === "fixture")).toHaveLength(2);
   });
   it("waits an hour at most between attempts", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
@@ -312,6 +364,24 @@ describe("old documents", () => {
     expect(reprocessed()).toHaveLength(1);
     expect(jobs()).toHaveLength(2);
   });
+  it("get their text back if Mistral finds none, and are never filled from it", async () => {
+    setup();
+    fixture.docs.set(1, old(1));
+    await worker.tick();
+    startBackfill(fixture.ctx, 1);
+    await worker.tick();
+    doc().content = "[OCR blank]";
+    await worker.tick();
+    expect(doc().content).toBe("Alter Text");
+    expect(jobs().at(-1)).toMatchObject({ state: "done" });
+    // Asking again means that Mistral reads it again.
+    doc().tags = [10];
+    await worker.tick();
+    expect(doc().content).toBe("[OCR pending: not read yet]");
+    await worker.tick();
+    expect(reprocessed().length).toBeGreaterThan(0);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(0);
+  });
   it("keep their text if Mistral does not read this kind of file", async () => {
     setup();
     fixture.docs.set(1, old(1, { mime_type: "message/rfc822", content: document().content }));
@@ -368,18 +438,36 @@ describe("documents without text", () => {
     expect(doc().tags).toEqual([99]);
     expect(fixture.providerCalls("decision.test")).toHaveLength(0);
   });
-  it("leaves a file Mistral cannot read to a person, who can ask again", async () => {
+  it("fails a file Mistral cannot read at once, and reads it again on request", async () => {
     setup({ content: "[OCR blocked: Mistral answered HTTP 422]" });
     await worker.tick();
-    const [job] = jobs("ocr");
-    expect(job?.state).toBe("failed");
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "failed", last_error: "Mistral answered HTTP 422" }]);
+    expect(jobs("ocr")).toMatchObject([{ state: "done" }]);
+    expect(doc().tags).toEqual([99, 12]);
     expect(reprocessed()).toEqual([]);
-    retryJob(fixture.ctx, job?.id ?? "");
+    retryJob(fixture.ctx, jobs()[0]?.id ?? "");
+    await worker.tick();
     await worker.tick();
     expect(reprocessed()).toEqual([1]);
-    updateJob(fixture.db, job?.id ?? "", { lease_expires_at: "2020-01-01" });
+    expect(jobs()).toMatchObject([{ state: "retry_wait" }]);
+  });
+  it("finishes an empty file Mistral does not read, instead of waiting for it", async () => {
+    setup({ content: "", mime_type: "message/rfc822" });
     await worker.tick();
-    expect(jobs("ocr")).toMatchObject([{ state: "failed", attempts: 1 }]);
+    expect(jobs()).toMatchObject([{ state: "done", last_error: "no text" }]);
+    expect(reprocessed()).toEqual([]);
+  });
+  it("does not let one document without text stop the others", async () => {
+    setup({ content: "[OCR blank]" });
+    fixture.docs.set(2, document(2));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fixture.fail = (url, init) =>
+      url.pathname.endsWith("/bulk_edit/") && String(init.body).includes("[1]")
+        ? respond({}, 403)
+        : undefined;
+    await worker.tick();
+    expect(fixture.docs.get(2)?.document_type).toBe(2);
   });
   it("keeps the queue going when Paperless refuses one document", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-01T00:00:00Z") });

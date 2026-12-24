@@ -93,11 +93,14 @@ function tagQuestions(ctx: Context, doc: PaperlessDocument, catalog: Catalog) {
       );
     });
 }
-function customQuestions(ctx: Context, catalog: Catalog, type?: string) {
+function customQuestions(ctx: Context, doc: PaperlessDocument, catalog: Catalog, type?: string) {
   const threshold = ctx.config.decision.thresholds.customField;
   return customFields(ctx.config, catalog, type).flatMap((entity): Question[] => {
     const field = `custom:${entity.name}`;
     const checks = { customFieldId: entity.id };
+    // A choice that has been made is not questioned.
+    if (doc.custom_fields.some(({ field: id, value }) => id === entity.id && value != null))
+      return [];
     const text = describe(ctx.config, entity.name);
     if (entity.data_type === "boolean")
       return [yesNoQuestion(field, `${text}: does this hold for the document?`, threshold, checks)];
@@ -117,7 +120,7 @@ export async function decide(
   const { thresholds } = ctx.config.decision;
   const questions = [
     ...tagQuestions(ctx, doc, catalog),
-    ...customQuestions(ctx, catalog, current),
+    ...customQuestions(ctx, doc, catalog, current),
     ...pathQuestion(ctx, doc, catalog),
   ];
   const asksType = types.length > 0 && types.length <= FITTING;
@@ -169,7 +172,7 @@ export async function decideTypeFields(
 ): Promise<Candidate[]> {
   const limited = (entity: Entity) => ctx.config.fields[entity.name]?.documentTypes?.includes(type);
   const custom_fields = catalog.custom_fields.filter(limited);
-  const questions = customQuestions(ctx, { ...catalog, custom_fields }, type);
+  const questions = customQuestions(ctx, doc, { ...catalog, custom_fields }, type);
   if (!questions.length) return [];
   const answers = await ctx.decisions.decide(
     doc.content,

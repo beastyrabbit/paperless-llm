@@ -67,11 +67,6 @@ function Trouble({ row, shell }: { row: HistoryRow; shell: Shell }) {
               In Paperless ansehen
             </a>
           )}
-          {failed && job.stage === "ocr" && (
-            <button class="btn" type="submit" formaction={`/verlauf/${job.id}/ohne-text`}>
-              Alten Text behalten
-            </button>
-          )}
           {["failed", "retry_wait"].includes(job.state) && (
             <button class="btn" type="submit">
               Jetzt versuchen

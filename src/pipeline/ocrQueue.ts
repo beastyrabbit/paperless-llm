@@ -11,23 +11,73 @@ const HOUR = 3_600_000;
 const PATIENCE = HOUR / 4;
 const PER_TICK = 20;
 /** The last_error of finished jobs for documents that have nothing to read, for example a photo. */
-export const NO_TEXT = "no text";
+const NO_TEXT = "no text";
 const later = (ms: number) => new Date(Date.now() + ms).toISOString();
 const keyOf = (docId: number) => `ocr:${docId}`;
 const jobOf = (ctx: Context, docId: number) =>
   ctx.db.prepare("SELECT * FROM jobs WHERE idempotency_key=?").get(keyOf(docId)) as Job | undefined;
 
+/** Mistral does not read other kinds of files, for example e-mails. */
+const isScan = (doc: PaperlessDocument) => /^(application\/pdf|image\/)/.test(doc.mime_type ?? "");
+/** The queue has ended for this document, and Mistral found nothing. */
+const wasGivenUp = (job?: Job) => job?.state === "done" && job.last_error === NO_TEXT;
+
 /** True for an old document whose text may still come from another text recognition. */
-export function needsReading(ctx: Context, doc: PaperlessDocument) {
-  // Mistral does not read other kinds of files, for example e-mails.
-  const scan = /^(application\/pdf|image\/)/.test(doc.mime_type ?? "");
-  return scan && isOld(ctx, doc) && !jobOf(ctx, doc.id);
+function needsReading(ctx: Context, doc: PaperlessDocument) {
+  const job = jobOf(ctx, doc.id);
+  return isScan(doc) && isOld(ctx, doc) && (!job || wasGivenUp(job));
 }
-/** Puts an old document into the queue. The plugin only replaces a text that is marked as open. */
-export async function startReading(ctx: Context, doc: PaperlessDocument) {
-  saveText(ctx, doc.id, doc.content);
+/** Asks for a new attempt. The plugin only replaces a text that is marked as open. */
+async function readAnew(ctx: Context, doc: PaperlessDocument) {
+  if (ocrState(doc.content).state === "ready") saveText(ctx, doc.id, doc.content);
   await ctx.paperless.setText(doc.id, "[OCR pending: not read yet]");
-  enqueue(ctx.db, doc.id, "ocr", keyOf(doc.id), ctx.configHash);
+  updateJob(ctx.db, enqueue(ctx.db, doc.id, "ocr", keyOf(doc.id), ctx.configHash).id, {
+    state: "queued",
+    last_error: null,
+  });
+}
+/**
+ * True if the text can be used. Otherwise the document is put into the queue, or finished if there
+ * is nothing to read.
+ */
+export async function hasText(ctx: Context, doc: PaperlessDocument): Promise<boolean> {
+  if (ocrState(doc.content).state === "ready" && !needsReading(ctx, doc)) return true;
+  await queue(ctx, doc, true);
+  return false;
+}
+async function queue(ctx: Context, doc: PaperlessDocument, requested: boolean) {
+  const ocr = ocrState(doc.content);
+  const givenUp = wasGivenUp(jobOf(ctx, doc.id));
+  if (givenUp && !requested) return;
+  if (!doc.content.trim() && !isScan(doc)) return finish(ctx, doc.id, "done", NO_TEXT);
+  if (givenUp || ocr.state === "ready") return readAnew(ctx, doc);
+  if (ocr.state === "blank") return finish(ctx, doc.id, "done", NO_TEXT);
+  if (ocr.state === "blocked") return finish(ctx, doc.id, "failed", ocr.reason);
+  scheduleNext(ctx, doc.id, ocr.reason);
+}
+/**
+ * Ends the work on a document Mistral found no text in or cannot read. An old document gets back
+ * the text it had before, but no field is filled from it.
+ */
+async function finish(ctx: Context, docId: number, state: "done" | "failed", reason: string) {
+  await serviceTags(ctx, docId, state === "done" ? "clean" : "failed");
+  // Last, because from then on the text looks as if it could be used.
+  const text = savedText(ctx, docId);
+  if (text) await ctx.paperless.setText(docId, text);
+  saveText(ctx, docId, undefined);
+  const ended = { lease_expires_at: null, next_attempt_at: null };
+  const ocr = enqueue(ctx.db, docId, "ocr", keyOf(docId), ctx.configHash);
+  updateJob(ctx.db, ocr.id, { ...ended, state: "done", last_error: NO_TEXT });
+  const waiting = ctx.db
+    .prepare(
+      "SELECT id FROM jobs WHERE doc_id=? AND stage='metadata' AND state IN ('queued','running','retry_wait')",
+    )
+    .pluck()
+    .all(docId) as string[];
+  // Without a job of its own the document would count as one nobody has worked on.
+  if (!waiting.length)
+    waiting.push(enqueue(ctx.db, docId, "metadata", `text:${id()}`, ctx.configHash).id);
+  for (const jobId of waiting) updateJob(ctx.db, jobId, { ...ended, state, last_error: reason });
 }
 /** Documents that show the plugin's marker, and those this queue still has open. */
 export async function waitingForText(ctx: Context) {
@@ -42,50 +92,19 @@ export async function waitingForText(ctx: Context) {
   const others = open.map(({ doc_id }) => doc_id).filter((id) => !known.has(id));
   return [...marked, ...(await ctx.paperless.listByIds(others))];
 }
-/** Ends the work on a document Mistral cannot read, and gives it back the text it had before. */
-export async function giveUpReading(ctx: Context, docId: number) {
-  const text = savedText(ctx, docId);
-  if (text) await ctx.paperless.setText(docId, text);
-  await finishWithoutText(ctx, docId);
-}
-/** Ends the work on a document that has no text to read. */
-export async function finishWithoutText(ctx: Context, docId: number) {
-  await serviceTags(ctx, docId, "clean");
-  saveText(ctx, docId, undefined);
-  const done = { state: "done", last_error: NO_TEXT, next_attempt_at: null } as const;
-  updateJob(ctx.db, enqueue(ctx.db, docId, "ocr", keyOf(docId), ctx.configHash).id, done);
-  // Without a finished job the document would count as one nobody has worked on.
-  updateJob(
-    ctx.db,
-    enqueue(ctx.db, docId, "metadata", `metadata:${docId}:${id()}`, ctx.configHash).id,
-    done,
-  );
-  ctx.db
-    .prepare(
-      "UPDATE jobs SET state='done',last_error=?,next_attempt_at=NULL,updated_at=? WHERE doc_id=? AND stage='metadata' AND state IN ('queued','retry_wait')",
-    )
-    .run(NO_TEXT, now(), docId);
-}
 /** Schedules the next attempt for a document without text. */
-export function recordMissingText(ctx: Context, doc: PaperlessDocument) {
-  const ocr = ocrState(doc.content);
-  if (ocr.state === "ready") return;
-  const known = jobOf(ctx, doc.id);
+function scheduleNext(ctx: Context, docId: number, reason: string) {
+  const known = jobOf(ctx, docId);
   // An attempt is still running, or someone just asked for one.
   if (known?.state === "queued") return;
   if (known?.state === "running" && (known.lease_expires_at ?? "") > now()) return;
   const started = known && known.state !== "done" ? known.next_attempt_at : null;
-  const blocked = ocr.state === "blocked";
-  updateJob(ctx.db, enqueue(ctx.db, doc.id, "ocr", keyOf(doc.id), ctx.configHash).id, {
-    state: blocked ? "failed" : "retry_wait",
-    last_error: ocr.reason,
+  updateJob(ctx.db, enqueue(ctx.db, docId, "ocr", keyOf(docId), ctx.configHash).id, {
+    state: "retry_wait",
+    last_error: reason,
     lease_expires_at: null,
-    next_attempt_at: blocked ? null : (started ?? later(HOUR)),
+    next_attempt_at: started ?? later(HOUR),
   });
-}
-async function record(ctx: Context, doc: PaperlessDocument, requested: boolean) {
-  if (ocrState(doc.content).state !== "blank") return recordMissingText(ctx, doc);
-  if (requested || jobOf(ctx, doc.id)?.last_error !== NO_TEXT) await finishWithoutText(ctx, doc.id);
 }
 /**
  * Keeps documents without text in the queue until Mistral has read them. The plugin in Paperless
@@ -102,7 +121,14 @@ export async function tendOcrQueue(
       .map((doc) => [doc.id, doc]),
   );
   const wanted = new Set(requested.map((doc) => doc.id));
-  for (const doc of waiting.values()) await record(ctx, doc, wanted.has(doc.id));
+  for (const doc of waiting.values())
+    try {
+      await queue(ctx, doc, wanted.has(doc.id));
+    } catch (error) {
+      // One document that cannot be changed must not hold up the others.
+      if (error instanceof NetworkError) throw error;
+      console.error("Could not finish a document without text; will retry");
+    }
   const jobs = ctx.db
     .prepare("SELECT * FROM jobs WHERE stage='ocr' AND state<>'done' ORDER BY next_attempt_at")
     .all() as Job[];

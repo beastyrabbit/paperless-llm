@@ -96,13 +96,16 @@ async function forgetDeleted(ctx: Context) {
     "DELETE FROM jobs WHERE doc_id=? AND state NOT IN ('running','done')",
   );
   // The list may be older than the document, so only a clear answer counts.
-  for (const docId of missing) if (!(await ctx.paperless.findDocument(docId))) forget.run(docId);
+  for (const docId of missing) {
+    if (await ctx.paperless.findDocument(docId)) continue;
+    forget.run(docId);
+    saveText(ctx, docId, undefined);
+  }
 }
 
 export type Standing = "fertig" | "laeuft" | "text" | "fehler" | "offen";
 /** Where a document stands. The first rule that applies wins. */
 const STANDING = `CASE
-  WHEN ocr.state='failed' THEN 'fehler'
   WHEN ocr.state IN ('queued','running','retry_wait') THEN 'text'
   WHEN meta.state IN ('queued','running','retry_wait') THEN 'laeuft'
   WHEN meta.state='failed' THEN 'fehler'

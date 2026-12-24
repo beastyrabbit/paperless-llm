@@ -1,21 +1,28 @@
 import { getJob, type Job, updateJob } from "../db/store.js";
 import type { Catalog, PaperlessDocument } from "../paperless/client.js";
 import { empty, equal, json, parseJson, sha256 } from "../util.js";
-import { applyCandidates, fieldValue, humanOwned, isImportDefault, serviceTags } from "./apply.js";
+import {
+  applyCandidates,
+  fieldValue,
+  humanOwned,
+  isImportDefault,
+  rememberValues,
+  serviceTags,
+} from "./apply.js";
 import { refreshDocument } from "./archive.js";
 import type { Candidate, Context } from "./context.js";
 import { type Decisions, decide, decideTypeFields } from "./decide.js";
-import { type Choice, settleSender, settleType, toCandidate } from "./entities.js";
-import { type Doubt, type Extraction, extract, readAgain } from "./extract.js";
-import { type Checked, check, gate } from "./gate.js";
 import {
-  finishWithoutText,
-  NO_TEXT,
-  needsReading,
-  recordMissingText,
-  startReading,
-} from "./ocrQueue.js";
-import { ocrState } from "./ocrState.js";
+  type Choice,
+  type SenderAnswer,
+  settleSender,
+  settleType,
+  toCandidate,
+} from "./entities.js";
+import { type Doubt, type Extraction, extract, readAgain } from "./extract.js";
+import { customFields } from "./fields.js";
+import { type Checked, check, gate } from "./gate.js";
+import { hasText } from "./ocrQueue.js";
 
 /** Finished steps. A retry continues after the last one and pays for nothing twice. */
 interface Progress {
@@ -23,6 +30,7 @@ interface Progress {
   basis?: string;
   decisions?: Decisions;
   type?: Choice;
+  senderSearch?: SenderAnswer;
   sender?: Choice;
   choicesApplied?: boolean;
   /** Steps that depend on the type. */
@@ -68,11 +76,24 @@ async function choose(
       type && !settled("document_type") ? await settleType(ctx, doc, catalog, type) : null;
   save();
   if (progress.sender === undefined)
-    progress.sender = settled("correspondent") ? null : await settleSender(ctx, doc, catalog);
+    progress.sender = settled("correspondent")
+      ? null
+      : await settleSender(ctx, doc, catalog, async (find) => {
+          progress.senderSearch ??= await find();
+          save();
+          return progress.senderSearch;
+        });
   save();
+  const [newType] = await toCandidate(ctx, doc, catalog, "document_type", progress.type);
+  const typeId = newType?.value ?? doc.document_type;
+  const typeName =
+    newType?.checks?.displayValue ?? catalog.document_types.find(({ id }) => id === typeId)?.name;
+  // Fields that belonged to the former type only are left out.
+  const custom = customFields(ctx.config, catalog, typeName as string | undefined);
+  const applies = new Set(custom.map(({ name }) => `custom:${name}`));
   await applyCandidates(ctx, doc.id, [
-    ...fields,
-    ...(await toCandidate(ctx, doc, catalog, "document_type", progress.type)),
+    ...fields.filter(({ field }) => !field.startsWith("custom:") || applies.has(field)),
+    ...(newType ? [newType] : []),
     ...(await toCandidate(ctx, doc, catalog, "correspondent", progress.sender)),
   ]);
   progress.choicesApplied = true;
@@ -140,24 +161,20 @@ export async function metadata(base: Context, job: Job) {
       lease_owner: null,
       lease_expires_at: null,
     });
-  const text = ocrState(doc.content).state;
-  if (text === "blank") {
-    await finishWithoutText(ctx, doc.id);
-    return finish("done", NO_TEXT);
-  }
-  if (text !== "ready" || needsReading(ctx, doc)) {
-    // The OCR queue asks for the text and wakes this job when it is there.
-    if (text === "ready") await startReading(ctx, doc);
-    else recordMissingText(ctx, doc);
+  if (!(await hasText(ctx, doc))) {
+    // The queue wakes this job when the text is there, unless it has ended it already.
+    if (getJob(ctx.db, job.id)?.state !== "running") return;
     updateJob(ctx.db, job.id, { next_attempt_at: new Date(Date.now() + 3_600_000).toISOString() });
-    return finish("retry_wait", WAITS_FOR_TEXT);
+    return finish("retry_wait", "Waits for Mistral");
   }
   const basis = sha256(`${ctx.configHash}\n${doc.content}`);
   const saved = parseJson<Progress>(getJob(ctx.db, job.id)?.response_json ?? null, {});
   const progress = saved.basis === basis ? saved : { basis };
   const save = () => updateJob(ctx.db, job.id, { response_json: json(progress) });
   if (!progress.choicesApplied) {
-    await choose(ctx, doc, await ctx.paperless.catalog(), progress, save);
+    const catalog = await ctx.paperless.catalog();
+    rememberValues(ctx, doc, catalog);
+    await choose(ctx, doc, catalog, progress, save);
     doc = await ctx.paperless.getDocument(job.doc_id);
   }
   // Read again, because the type or the sender may be new.
@@ -165,4 +182,3 @@ export async function metadata(base: Context, job: Job) {
   await serviceTags(ctx, doc.id, "clean");
   finish("done");
 }
-const WAITS_FOR_TEXT = "Waits for Mistral";

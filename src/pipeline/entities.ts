@@ -56,7 +56,7 @@ export async function settleType(
     "check",
   );
   const name = cleanName(answer.name);
-  if (answer.decision === "new" && name) return { create: name };
+  if (answer.decision === "new" && isTypeName(name)) return { create: name };
   const known = types.some(({ id }) => id === answer.id);
   if (answer.decision !== "existing" || !known || answer.id === null) return null;
   return answer.id === current ? null : { id: answer.id };
@@ -65,6 +65,10 @@ const cleanName = (name: string | null) => {
   const trimmed = name?.replace(/\s+/g, " ").trim() ?? "";
   return trimmed.length <= 128 ? trimmed : "";
 };
+
+/** A type is a few plain words. Anything else was not meant as a name. */
+const isTypeName = (name: string) =>
+  name.length <= 40 && /^\p{L}[\p{L}\p{N}-]+(?: [\p{L}\p{N}-]+){0,2}$/u.test(name);
 
 const searchInput = z.strictObject({
   query: z.string().describe("A name or a part of it. Spelling mistakes are fine."),
@@ -93,7 +97,7 @@ Answer "unclear" if the document does not name its sender.`;
 const checkerSystem = `${senderSystem}
 Another model has proposed an answer that would create a new sender or replace the current one, or it was not sure. Check it with your own searches. Avoid duplicates above all.`;
 
-type SenderAnswer = z.infer<typeof senderAnswer>;
+export type SenderAnswer = z.infer<typeof senderAnswer>;
 async function findSender(
   ctx: Context,
   doc: PaperlessDocument,
@@ -102,6 +106,7 @@ async function findSender(
   notes: Record<string, unknown>,
 ): Promise<SenderAnswer> {
   const seen = new Set<number>();
+  let searched = false;
   return ctx.llm.withTools<SenderAnswer>(
     tools,
     "answer",
@@ -109,6 +114,7 @@ async function findSender(
     JSON.stringify({ recipients: ctx.config.owner.names, ...notes, document: doc.content }),
     (tool, input) => {
       if (tool === "search_senders") {
+        searched = true;
         const found = searchNames((input as z.infer<typeof searchInput>).query, senders);
         for (const { id } of found) seen.add(id);
         return {
@@ -118,6 +124,8 @@ async function findSender(
         };
       }
       const answer = input as SenderAnswer;
+      if (answer.decision === "new" && !searched)
+        return { reply: "Error: search the known senders first" };
       if (answer.decision === "existing" && !seen.has(answer.id ?? -1))
         return { reply: "Error: use an id from your searches" };
       return { done: answer };
@@ -125,24 +133,26 @@ async function findSender(
     { role },
   );
 }
-/** Keeps only what can be written: a known entry, or a new name the document really shows. */
+/** Keeps only what the document shows: a known entry, or a new name that is in the passage. */
 function usable(ctx: Context, doc: PaperlessDocument, answer: SenderAnswer): Choice {
-  const quote = answer.quote ?? undefined;
-  if (answer.decision === "existing" && answer.id !== null) return { id: answer.id, quote };
+  const { decision, id, quote } = answer;
+  if (!quote || !groundedRange(doc.content, quote)) return null;
+  if (decision === "existing" && id !== null) return { id, quote };
   const name = cleanName(answer.name);
-  if (answer.decision !== "new" || !name || isOwner(ctx, name)) return null;
-  const shown = [quote, name].some((text) => text && groundedRange(doc.content, text));
-  return shown ? { create: name, quote } : null;
+  if (decision !== "new" || !normalize(name) || isOwner(ctx, name)) return null;
+  return normalize(quote).includes(normalize(name)) ? { create: name, quote } : null;
 }
 /** The normal model searches. The stronger one decides about new, replaced and unclear senders. */
 export async function settleSender(
   ctx: Context,
   doc: PaperlessDocument,
   catalog: Catalog,
+  /** Keeps the first answer, so that it is paid for once. */
+  search: (find: () => Promise<SenderAnswer>) => Promise<SenderAnswer> = (find) => find(),
 ): Promise<Choice> {
   const senders = catalog.correspondents.filter(({ name }) => !isOwner(ctx, name));
   const current = doc.correspondent;
-  const first = await findSender(ctx, doc, senders, "normal", {});
+  const first = await search(() => findSender(ctx, doc, senders, "normal", {}));
   const found = first.decision === "existing" ? first.id : undefined;
   if (found !== undefined && found === current) return null;
   const grounded = Boolean(first.quote && groundedRange(doc.content, first.quote));

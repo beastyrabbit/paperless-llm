@@ -13,7 +13,6 @@ const tabs: [Page, string, string][] = [
 export const notices: Record<string, { title: string; text: string }> = {
   versuch: { title: "Eingeplant", text: "Der neue Versuch startet gleich." },
   dokument: { title: "Eingeplant", text: "Das Dokument kommt als Nächstes dran." },
-  abgeschlossen: { title: "Abgeschlossen", text: "Das Dokument behält den Text von vorher." },
   stapel: { title: "Eingeplant", text: "Die Bearbeitung startet gleich." },
   gestoppt: { title: "Angehalten", text: "Was noch nicht begonnen hatte, ist zurückgenommen." },
   lauf: { title: "Eingeplant", text: "Die Verknüpfung startet in der nächsten Minute." },
