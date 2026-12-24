@@ -200,22 +200,23 @@ function stage(ctx: Context, doc: PaperlessDocument, field: Candidate, conflict:
     )
     .get(doc.id, field.field, json(field.value ?? null)) as Change | undefined;
   const original = fieldValue(doc, field.field, field.checks);
+  // A page someone has open shows the old original value. Its decision must not apply to the new one.
+  const reusable = existing?.original_value_json === json(original) ? existing : undefined;
   const checks = { ...field.checks, candidatePassed: field.passed, humanConflict: conflict };
-  if (existing)
+  if (reusable)
     ctx.db
       .prepare(
-        "UPDATE changes SET original_value_json=?,evidence_quote=?,confidence=?,check_results_json=?,proposal_id=? WHERE id=?",
+        "UPDATE changes SET evidence_quote=?,confidence=?,check_results_json=?,proposal_id=? WHERE id=?",
       )
       .run(
-        json(original),
         field.evidenceQuote ?? null,
         field.confidence ?? null,
         json(checks),
         proposal?.id ?? null,
-        existing.id,
+        reusable.id,
       );
   const changeId =
-    existing?.id ??
+    reusable?.id ??
     recordChange(ctx.db, {
       docId: doc.id,
       field: field.field,

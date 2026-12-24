@@ -272,12 +272,16 @@ describe("value checks", () => {
       [345, "345", "Units: 12345"],
       [345, "345", "Saldo -345"],
       [345, "345", "Summe 12.345"],
+      [345, "345", "Saldo:-345"],
       [12, "Menge 12", "Menge 12,5"],
+      [12, "Menge 12,", "Menge 12,5"],
     ] as const;
     for (const [value, quote, content] of cut)
       expect((await run(reading("integer", value, quote), content))[0]?.passed).toBe(false);
     const again = await run(reading("integer", 345, "345"), "Nr. 12345, Menge 345.");
     expect(again[0]?.passed).toBe(true);
+    const part = await run(reading("string", "0012", "0012"), "RE-2026-0012");
+    expect(part[0]?.passed).toBe(true);
   });
   it("asks once whether dates and amounts mean the right thing", async () => {
     fixture = new Fixture();

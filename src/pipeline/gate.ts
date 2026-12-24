@@ -28,21 +28,20 @@ function plain(text: string) {
   }
   return { value, origin };
 }
-/** True if the passage starts or ends inside a number, like 345 in 12345 or in -345. */
-function cutsNumber(text: string, start: number, end: number) {
-  const before = text.slice(Math.max(0, start - 2), start);
-  const after = text.slice(end, end + 2);
-  return (
-    (/\d/.test(text[start] ?? "") && /(?:\d|\d[.,]|(?:^|\s)[-+])$/.test(before)) ||
-    (/\d/.test(text[end - 1] ?? "") && /^(?:\d|[.,]\d)/.test(after))
-  );
+/** True if a passage that starts or ends here cuts a number, like 345 in 12345 or in -345. */
+function splitsNumber(text: string, position: number) {
+  const left = text.slice(Math.max(0, position - 2), position);
+  const right = text.slice(position, position + 2);
+  if (/^\d/.test(right)) return /(?:\d|\d[.,]|(?:^|[^\p{L}\p{N}])[-+])$/u.test(left);
+  return /^[.,]\d/.test(right) && /\d$/.test(left);
 }
 export function groundedRange(text: string, quote: string): { start: number; end: number } | null {
   const source = plain(text);
   const needle = plain(quote).value;
   let index = needle ? source.value.indexOf(needle) : -1;
-  while (index !== -1 && cutsNumber(source.value, index, index + needle.length))
-    index = source.value.indexOf(needle, index + 1);
+  const cut = (start: number) =>
+    splitsNumber(source.value, start) || splitsNumber(source.value, start + needle.length);
+  while (index !== -1 && cut(index)) index = source.value.indexOf(needle, index + 1);
   if (index === -1) return null;
   const last = source.origin[index + needle.length - 1] ?? 0;
   return { start: source.origin[index] ?? 0, end: last + 1 };
@@ -189,7 +188,7 @@ function check(doc: PaperlessDocument, { field, value, quote }: Reading): Candid
     valueInQuote: Boolean(quote && parsed !== null && valueInQuote(parsed, field.kind, quote)),
   };
   // A document cannot be issued after it was filed.
-  if (field.field === "created" && parsed !== null && String(parsed) > doc.added.slice(0, 10)) {
+  if (field.field === "created" && typeof parsed === "string" && parsed > doc.added.slice(0, 10)) {
     checks.typeValid = false;
     checks.reason = "Date is later than the import";
   }

@@ -19,7 +19,13 @@ interface Progress {
   resolved?: Candidate[];
   choicesApplied?: boolean;
   /** Steps that depend on the settled type. */
-  typed?: { type?: string; choices?: Candidate[]; extraction?: Extraction; read?: Candidate[] };
+  typed?: {
+    type?: string;
+    choices?: Candidate[];
+    choicesApplied?: boolean;
+    extraction?: Extraction;
+    read?: Candidate[];
+  };
 }
 export class UnreadableText extends Error {
   constructor() {
@@ -68,10 +74,12 @@ async function read(
   const typed = progress.typed?.type === type && progress.typed ? progress.typed : { type };
   progress.typed = typed;
   // Fields limited to this type could not be asked about before the type was known.
-  if (type && type !== progress.decisions?.type) {
+  if (type && type !== progress.decisions?.type && !typed.choicesApplied) {
     typed.choices ??= await decideTypeFields(ctx, doc, catalog, type);
     save();
     await applyCandidates(ctx, doc.id, typed.choices);
+    typed.choicesApplied = true;
+    save();
   }
   typed.extraction ??= await extract(ctx, doc, catalog, { type, correspondent });
   save();

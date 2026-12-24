@@ -112,6 +112,22 @@ describe("one document", () => {
     expect(jobs()).toMatchObject([{ state: "done" }]);
     expect(doc().custom_fields).toContainEqual({ field: 105, value: "option-a" });
   });
+  it("does not ask again about a choice a person rejected during an outage", async () => {
+    setup({ document_type: null });
+    fixture.ctx.config.fields.category = { documentTypes: ["Invoice"], ignore: false };
+    const original = fixture.decide;
+    fixture.decide = (question) =>
+      question.instructions.includes("which option") ? ["option-a", 0.5] : original(question);
+    fixture.fail = (url) => (url.host === "cloud.test" ? respond({}, 503) : undefined);
+    await worker.tick();
+    expect(heldChanges(fixture.ctx, 1)).toMatchObject([{ field_name: "custom:category" }]);
+    await rejectReview(fixture.ctx, 1);
+    fixture.fail = undefined;
+    runNow(jobs()[0]);
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(heldChanges(fixture.ctx, 1)).toEqual([]);
+  });
   it("keeps a title a person wrote without asking about it", async () => {
     setup({ title: "Mein Titel" });
     await worker.tick();

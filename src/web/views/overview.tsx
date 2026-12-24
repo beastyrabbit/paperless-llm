@@ -168,6 +168,12 @@ function Recent({ rows, shell }: { rows: HistoryRow[]; shell: Shell }) {
     </Part>
   );
 }
+function linkResult(run?: LinkRun) {
+  if (!run) return "steht noch aus";
+  const { report, job } = run;
+  if (report) return `${report.linked} verknüpft, ${report.held} bei dir`;
+  return technical(job.last_error);
+}
 function Links({ link, config }: { link?: LinkRun; config: Config["documentLinks"] }) {
   const ran = link && !["queued", "running"].includes(link.job.state) ? link : undefined;
   const next = ran && Date.parse(ran.job.created_at) + config.intervalDays * DAY;
@@ -184,14 +190,7 @@ function Links({ link, config }: { link?: LinkRun; config: Config["documentLinks
               className="factrow"
               of={[
                 ["Letzter Lauf", ran ? dateText(ran.job.created_at) : "noch keiner"],
-                [
-                  "Ergebnis",
-                  ran?.report
-                    ? `${ran.report.linked} verknüpft, ${ran.report.held} bei dir`
-                    : ran
-                      ? technical(ran.job.last_error)
-                      : "steht noch aus",
-                ],
+                ["Ergebnis", linkResult(ran)],
                 ["Nächster Lauf", next ? dateText(new Date(next).toISOString()) : "in Kürze"],
               ]}
             />

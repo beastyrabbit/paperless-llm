@@ -162,9 +162,13 @@ describe("review", () => {
   it("brings a held value up to date when a later run finds it again", async () => {
     const doc = setup();
     await applyCandidates(fixture.ctx, 1, [total("5.00", false)]);
+    const [shown] = held();
     doc.custom_fields = [{ field: 101, value: "7.00" }];
     await applyCandidates(fixture.ctx, 1, [total("5.00", false)]);
     expect(held()).toHaveLength(1);
+    // A page opened before the edit cannot approve over it.
+    await approveReview(fixture.ctx, 1, [shown?.id ?? ""]);
+    expect(doc.custom_fields).toEqual([{ field: 101, value: "7.00" }]);
     expect((await approveReview(fixture.ctx, 1)).conflicts).toEqual([]);
     expect(doc.custom_fields).toEqual([{ field: 101, value: "5.00" }]);
     // What was unsure before is written once it is certain.

@@ -26,6 +26,7 @@ const pause = () => new Promise<void>((resolve) => setImmediate(resolve));
 /** One reference number and the documents that carry it in a match field. */
 interface Reference {
   label: string;
+  number: string;
   parts: string[];
   owners: Set<number>;
 }
@@ -45,7 +46,12 @@ function collectReferences(
       if (number.length < minLength || !/\d/.test(number)) continue;
       // An invoice and a contract may have the same number by chance.
       const key = `${field}:${number}`;
-      const entry = references.get(key) ?? { label: String(value), parts, owners: new Set() };
+      const entry = references.get(key) ?? {
+        label: String(value),
+        number,
+        parts,
+        owners: new Set(),
+      };
       entry.owners.add(doc.id);
       references.set(key, entry);
     }
@@ -71,6 +77,15 @@ async function findMentions(documents: PaperlessDocument[], references: Map<stri
   }
   return mentions;
 }
+/** Documents that have the same number in another match field. Their text means that one. */
+function ownersElsewhere(references: Map<string, Reference>, reference: Reference) {
+  return new Set(
+    [...references.values()]
+      .filter((other) => other !== reference && other.number === reference.number)
+      .flatMap(({ owners }) => [...owners])
+      .filter((id) => !reference.owners.has(id)),
+  );
+}
 /** Every document that has the number, paired with every document that owns it. */
 function pairUp({ owners }: Reference, members: Set<number>): [doc: number, target: number][] {
   return [...owners].flatMap((target) =>
@@ -94,7 +109,9 @@ export async function matchLinks(
   let tooCommon = 0;
   for (const [key, reference] of references) {
     const found = mentions.get(key);
-    const members = new Set([...reference.owners, ...(found?.keys() ?? [])]);
+    const elsewhere = ownersElsewhere(references, reference);
+    const mentioning = [...(found?.keys() ?? [])].filter((id) => !elsewhere.has(id));
+    const members = new Set([...reference.owners, ...mentioning]);
     if (members.size > rule.maxGroupSize) {
       tooCommon++;
       continue;

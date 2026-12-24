@@ -89,7 +89,7 @@ describe("link matching", () => {
   it("does not mix up numbers of different fields", async () => {
     const contract = owner(2, "AB-1234");
     contract.custom_fields = [{ field: 104, value: "AB-1234" }];
-    contract.content = "";
+    contract.content = "Vertrag AB-1234";
     const result = await matchLinks([owner(1, "AB-1234"), contract], [103, 104], rule);
     expect(result.pairs).toEqual([]);
   });

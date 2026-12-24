@@ -33,19 +33,19 @@ export function fieldName(field: string) {
 export function valueText(value: unknown, field: string, kind?: OpenKind): string {
   if (value === null || value === undefined || value === "") return "kein Wert";
   if (typeof value === "boolean") return value ? "ja" : "nein";
-  if (typeof value === "object") return JSON.stringify(value);
-  if (field === "created" || kind === "date") return dateText(String(value), false);
+  const raw = typeof value === "string" ? value : JSON.stringify(value);
+  if (field === "created" || kind === "date") return dateText(raw, false);
   if (kind === "monetary") {
     // Paperless may put the currency in front of the amount.
-    const [, currency, amount] = /^([A-Z]{3})?(-?[\d.]+)$/.exec(String(value)) ?? [];
-    if (!amount) return String(value);
+    const [, currency, amount] = /^([A-Z]{3})?(-?[\d.]+)$/.exec(raw) ?? [];
+    if (!amount) return raw;
     return Number(amount).toLocaleString("de-DE", {
       style: "currency",
       currency: currency ?? "EUR",
     });
   }
-  if (kind === "float") return Number(value).toLocaleString("de-DE", { maximumFractionDigits: 20 });
-  return String(value);
+  if (kind === "float") return Number(raw).toLocaleString("de-DE", { maximumFractionDigits: 20 });
+  return raw;
 }
 
 interface Checks {
