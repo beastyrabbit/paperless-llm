@@ -7,8 +7,7 @@ export interface Job {
   idempotency_key: string;
   doc_id: number;
   stage: "metadata" | "ocr" | "links";
-  /** retry_wait continues by itself, waiting needs a decision by a person. */
-  state: "queued" | "running" | "retry_wait" | "waiting" | "done" | "failed";
+  state: "queued" | "running" | "retry_wait" | "done" | "failed";
   attempts: number;
   /** Attempts with an unusable answer. Outages do not count. */
   failures: number;
@@ -27,7 +26,6 @@ export interface Job {
 export interface Change {
   id: string;
   doc_id: number | null;
-  proposal_id: string | null;
   field_name: string;
   original_value_json: string | null;
   proposed_value_json: string | null;
@@ -38,17 +36,6 @@ export interface Change {
   applied_at: string | null;
   verified_at: string | null;
   created_at: string;
-}
-export interface Proposal {
-  id: string;
-  entity_kind: EntityKind;
-  dedup_key: string;
-  payload_json: string;
-  score: number | null;
-  evidence_json: string | null;
-  status: "pending" | "approved" | "rejected";
-  created_at: string;
-  resolved_at: string | null;
 }
 export const getJob = (db: DB, jobId: string) =>
   db.prepare("SELECT * FROM jobs WHERE id=?").get(jobId) as Job | undefined;
@@ -76,7 +63,6 @@ export function recordChange(
   db: DB,
   change: {
     docId?: number;
-    proposalId?: string;
     field: string;
     original: unknown;
     proposed: unknown;
@@ -88,11 +74,10 @@ export function recordChange(
 ) {
   const changeId = id();
   db.prepare(
-    "INSERT INTO changes(id,doc_id,proposal_id,field_name,original_value_json,proposed_value_json,evidence_quote,confidence,check_results_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    "INSERT INTO changes(id,doc_id,field_name,original_value_json,proposed_value_json,evidence_quote,confidence,check_results_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
   ).run(
     changeId,
     change.docId ?? null,
-    change.proposalId ?? null,
     change.field,
     json(change.original ?? null),
     json(change.proposed ?? null),
@@ -103,17 +88,4 @@ export function recordChange(
     now(),
   );
   return changeId;
-}
-export function propose(
-  db: DB,
-  entityKind: EntityKind,
-  key: string,
-  payload: unknown,
-  score?: number,
-  evidence?: unknown,
-) {
-  db.prepare(
-    "INSERT OR IGNORE INTO proposals(id,entity_kind,dedup_key,payload_json,score,evidence_json,status,created_at) VALUES(?,?,?,?,?,?,'pending',?)",
-  ).run(id(), entityKind, key, json(payload), score ?? null, json(evidence ?? {}), now());
-  return db.prepare("SELECT * FROM proposals WHERE dedup_key=?").get(key) as Proposal;
 }

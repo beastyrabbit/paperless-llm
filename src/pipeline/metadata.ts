@@ -1,30 +1,37 @@
 import { getJob, type Job, updateJob } from "../db/store.js";
 import type { Catalog, PaperlessDocument } from "../paperless/client.js";
-import { json, parseJson, sha256 } from "../util.js";
-import { applyCandidates, heldChanges, humanOwned, NAMED, settleTags } from "./apply.js";
+import { empty, equal, json, parseJson, sha256 } from "../util.js";
+import { applyCandidates, fieldValue, humanOwned, isImportDefault, serviceTags } from "./apply.js";
+import { refreshDocument } from "./archive.js";
 import type { Candidate, Context } from "./context.js";
-import { type Decisions, decide, decideTypeFields, type NamedKind } from "./decide.js";
-import { createdField, type Extraction, extract } from "./extract.js";
-import { openFields } from "./fields.js";
-import { gate } from "./gate.js";
-import { recordMissingText } from "./ocrQueue.js";
+import { type Decisions, decide, decideTypeFields } from "./decide.js";
+import { type Choice, settleSender, settleType, toCandidate } from "./entities.js";
+import { type Doubt, type Extraction, extract, readAgain } from "./extract.js";
+import { type Checked, check, gate } from "./gate.js";
+import {
+  finishWithoutText,
+  NO_TEXT,
+  needsReading,
+  recordMissingText,
+  startReading,
+} from "./ocrQueue.js";
 import { ocrState } from "./ocrState.js";
-import { resolve } from "./resolve.js";
 
 /** Finished steps. A retry continues after the last one and pays for nothing twice. */
 interface Progress {
   /** Text and configuration the steps are based on. */
   basis?: string;
   decisions?: Decisions;
-  resolved?: Candidate[];
+  type?: Choice;
+  sender?: Choice;
   choicesApplied?: boolean;
-  /** Steps that depend on the settled type. */
+  /** Steps that depend on the type. */
   typed?: {
     type?: string;
     choices?: Candidate[];
-    choicesApplied?: boolean;
     extraction?: Extraction;
-    read?: Candidate[];
+    checked?: Checked[];
+    corrected?: Checked[];
   };
 }
 export class UnreadableText extends Error {
@@ -43,7 +50,7 @@ function withAccounting(ctx: Context, job: Job): Context {
     llm: ctx.llm.withAccounting(account("llm")),
   };
 }
-/** Steps 1 and 2: choose among existing values, then look again where nothing fits. */
+/** Steps 1 and 2: choose among existing values, find the sender, and create what is missing. */
 async function choose(
   ctx: Context,
   doc: PaperlessDocument,
@@ -53,15 +60,41 @@ async function choose(
 ) {
   progress.decisions ??= await decide(ctx, doc, catalog);
   save();
-  const { readable, fields, open, asked } = progress.decisions;
+  const { readable, fields, type } = progress.decisions;
   if (!readable) throw new UnreadableText();
-  progress.resolved ??= await resolve(ctx, doc, catalog, open);
+  const settled = (field: string) => humanOwned(ctx, doc, { field });
+  if (progress.type === undefined)
+    progress.type =
+      type && !settled("document_type") ? await settleType(ctx, doc, catalog, type) : null;
   save();
-  await applyCandidates(ctx, doc.id, [...fields, ...progress.resolved], asked);
+  if (progress.sender === undefined)
+    progress.sender = settled("correspondent") ? null : await settleSender(ctx, doc, catalog);
+  save();
+  await applyCandidates(ctx, doc.id, [
+    ...fields,
+    ...(await toCandidate(ctx, doc, catalog, "document_type", progress.type)),
+    ...(await toCandidate(ctx, doc, catalog, "correspondent", progress.sender)),
+  ]);
   progress.choicesApplied = true;
   save();
 }
-/** Step 3: read the remaining fields with the settled type and sender as context. */
+/** Readings that failed a check, or that would replace a value Paperless already has. */
+function doubtful(
+  ctx: Context,
+  doc: PaperlessDocument,
+  { readings }: Extraction,
+  checked: Checked[],
+): Doubt[] {
+  return checked.flatMap((candidate) => {
+    const reading = readings.find(({ field }) => field.field === candidate.field);
+    const current = fieldValue(doc, candidate.field, candidate.checks);
+    const same = equal(current, candidate.value);
+    if (!reading || same || humanOwned(ctx, doc, candidate)) return [];
+    const replaces = !empty(current) && !isImportDefault(doc, candidate.field, current);
+    return candidate.passed && !replaces ? [] : [{ reading, current }];
+  });
+}
+/** Step 3: read the remaining fields with the type and the sender as context. */
 async function read(
   ctx: Context,
   doc: PaperlessDocument,
@@ -74,35 +107,28 @@ async function read(
   const typed = progress.typed?.type === type && progress.typed ? progress.typed : { type };
   progress.typed = typed;
   // Fields limited to this type could not be asked about before the type was known.
-  if (type && type !== progress.decisions?.type && !typed.choicesApplied) {
+  if (type && type !== progress.decisions?.askedFor)
     typed.choices ??= await decideTypeFields(ctx, doc, catalog, type);
-    save();
-    await applyCandidates(ctx, doc.id, typed.choices);
-    typed.choicesApplied = true;
-    save();
-  }
+  save();
   typed.extraction ??= await extract(ctx, doc, catalog, { type, correspondent });
   save();
-  typed.read ??= await gate(ctx, doc, typed.extraction.readings);
+  typed.checked ??= await gate(ctx, doc, typed.extraction.readings);
   save();
+  const doubts = doubtful(ctx, doc, typed.extraction, typed.checked);
+  typed.corrected ??= (await readAgain(ctx, doc, doubts))
+    .filter(({ value }) => value !== null && value !== "")
+    .map((reading) => check(doc, reading));
+  save();
+  const doubted = new Set(doubts.map(({ reading }) => reading.field.field));
   const title = typed.extraction.title?.trim().slice(0, 128);
-  const proposed: Candidate = { field: "title", value: title, passed: true };
-  // Every title differs from one a person wrote. Asking about each of them helps nobody.
-  // The same title may be an own write whose answer was lost.
-  const keep = title && (doc.title === title || !humanOwned(ctx, doc, proposed));
-  const titles = keep ? [proposed] : [];
-  await applyCandidates(
-    ctx,
-    doc.id,
-    [...typed.read, ...titles],
-    ["title", createdField.field, ...openFields(ctx.config, catalog, type).map((o) => o.field)],
-  );
+  await applyCandidates(ctx, doc.id, [
+    ...(typed.choices ?? []),
+    ...typed.checked.filter(({ field, passed }) => passed && !doubted.has(field)),
+    ...typed.corrected.filter(({ passed }) => passed),
+    ...(title ? [{ field: "title", value: title }] : []),
+  ]);
+  refreshDocument(ctx, await ctx.paperless.getDocument(doc.id), type, correspondent);
 }
-/** Type and sender are missing in Paperless and wait for a person. */
-const unsettled = (ctx: Context, doc: PaperlessDocument) =>
-  heldChanges(ctx, doc.id).some(
-    ({ field_name }) => NAMED.includes(field_name as NamedKind) && doc[field_name] === null,
-  );
 
 export async function metadata(base: Context, job: Job) {
   const ctx = withAccounting(base, job);
@@ -114,26 +140,29 @@ export async function metadata(base: Context, job: Job) {
       lease_owner: null,
       lease_expires_at: null,
     });
-  if (ocrState(doc.content).state !== "ready") {
+  const text = ocrState(doc.content).state;
+  if (text === "blank") {
+    await finishWithoutText(ctx, doc.id);
+    return finish("done", NO_TEXT);
+  }
+  if (text !== "ready" || needsReading(ctx, doc)) {
     // The OCR queue asks for the text and wakes this job when it is there.
-    recordMissingText(ctx, doc, true);
+    if (text === "ready") await startReading(ctx, doc);
+    else recordMissingText(ctx, doc);
     updateJob(ctx.db, job.id, { next_attempt_at: new Date(Date.now() + 3_600_000).toISOString() });
-    return finish("retry_wait", "Wartet auf Text");
+    return finish("retry_wait", WAITS_FOR_TEXT);
   }
   const basis = sha256(`${ctx.configHash}\n${doc.content}`);
   const saved = parseJson<Progress>(getJob(ctx.db, job.id)?.response_json ?? null, {});
   const progress = saved.basis === basis ? saved : { basis };
   const save = () => updateJob(ctx.db, job.id, { response_json: json(progress) });
-  const catalog = await ctx.paperless.catalog();
   if (!progress.choicesApplied) {
-    await choose(ctx, doc, catalog, progress, save);
+    await choose(ctx, doc, await ctx.paperless.catalog(), progress, save);
     doc = await ctx.paperless.getDocument(job.doc_id);
   }
-  if (unsettled(ctx, doc)) {
-    await settleTags(ctx, doc.id);
-    return finish("waiting", "Waits for your decision on the type or the sender");
-  }
-  await read(ctx, doc, catalog, progress, save);
-  await settleTags(ctx, doc.id);
+  // Read again, because the type or the sender may be new.
+  await read(ctx, doc, await ctx.paperless.catalog(), progress, save);
+  await serviceTags(ctx, doc.id, "clean");
   finish("done");
 }
+const WAITS_FOR_TEXT = "Waits for Mistral";

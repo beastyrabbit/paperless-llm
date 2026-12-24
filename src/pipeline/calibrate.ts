@@ -12,7 +12,7 @@ interface Row {
   /** Of the sure ones, how often it is the value in Paperless. */
   right: number;
 }
-const blank = { document_type: null, correspondent: null, storage_path: null, tags: [] };
+const blank = { document_type: null, storage_path: null, tags: [] };
 
 function compare(
   rows: Record<string, Row>,
@@ -25,7 +25,7 @@ function compare(
   rows[field] ??= { known: 0, sure: 0, right: 0 };
   const row = rows[field];
   row.known++;
-  if (!found?.passed) return;
+  if (!found) return;
   row.sure++;
   if (found.value === known) row.right++;
 }
@@ -46,10 +46,20 @@ export async function calibrate(ctx: Context) {
   );
   const rows: Record<string, Row> = {};
   for (const doc of documents) {
-    const { fields } = await decide(counted, { ...doc, ...blank }, catalog);
-    const find = (name: string) => fields.find(({ field }) => field === name);
-    for (const field of ["document_type", "correspondent", "storage_path"])
-      compare(rows, doc, field, find(field));
+    const { fields, type } = await decide(counted, { ...doc, ...blank }, catalog);
+    compare(
+      rows,
+      doc,
+      "document_type",
+      type?.sure ? { field: "document_type", value: type.guess } : undefined,
+    );
+    const path = "storage_path";
+    compare(
+      rows,
+      doc,
+      path,
+      fields.find(({ field }) => field === path),
+    );
     for (const found of fields)
       if (/^(tag|custom):/.test(found.field)) compare(rows, doc, found.field, found);
   }

@@ -3,24 +3,18 @@ import type { Shell } from "../model.js";
 import { dateText } from "../text.js";
 import { Alert } from "./components.js";
 
-export type Page = "uebersicht" | "pruefen" | "verlauf" | "einstellungen";
+export type Page = "uebersicht" | "verlauf" | "einstellungen";
 const tabs: [Page, string, string][] = [
   ["uebersicht", "/", "Übersicht"],
-  ["pruefen", "/pruefen", "Prüfen"],
   ["verlauf", "/verlauf", "Verlauf"],
   ["einstellungen", "/einstellungen", "Einstellungen"],
 ];
 /** What the last action did. The code comes back in the address after a form was sent. */
-export const notices: Record<string, { title: string; text: string; kind?: "warn" }> = {
-  gespeichert: { title: "Gespeichert", text: "Deine Entscheidung ist gespeichert." },
-  teilweise: {
-    title: "Nur teilweise gespeichert",
-    text: "Nicht alles konnte geschrieben werden, weil sich Werte in Paperless geändert haben. Der Rest ist gespeichert.",
-    kind: "warn",
-  },
+export const notices: Record<string, { title: string; text: string }> = {
   versuch: { title: "Eingeplant", text: "Der neue Versuch startet gleich." },
-  abgeschlossen: { title: "Abgeschlossen", text: "Das Dokument bleibt ohne Text." },
-  stapel: { title: "Eingeplant", text: "Der Stapel startet gleich." },
+  dokument: { title: "Eingeplant", text: "Das Dokument kommt als Nächstes dran." },
+  abgeschlossen: { title: "Abgeschlossen", text: "Das Dokument behält den Text von vorher." },
+  stapel: { title: "Eingeplant", text: "Die Bearbeitung startet gleich." },
   gestoppt: { title: "Angehalten", text: "Was noch nicht begonnen hatte, ist zurückgenommen." },
   lauf: { title: "Eingeplant", text: "Die Verknüpfung startet in der nächsten Minute." },
 };
@@ -29,7 +23,6 @@ function Tab({ page, shell, active }: { page: (typeof tabs)[number]; shell: Shel
   return (
     <a class="tab" href={href} aria-current={active === key ? "page" : undefined}>
       {text}
-      {key === "pruefen" && shell.decisions > 0 && <span class="tab-count">{shell.decisions}</span>}
       {key === "verlauf" && shell.counts.fehler > 0 && (
         <span class="tab-count tab-count-alert">{shell.counts.fehler}</span>
       )}
@@ -108,7 +101,7 @@ export function Layout({
               {summary}
             </header>
             {notice && notices[notice] && (
-              <Alert kind={notices[notice].kind ?? "ok"} title={notices[notice].title}>
+              <Alert kind="ok" title={notices[notice].title}>
                 {notices[notice].text}
               </Alert>
             )}
@@ -125,10 +118,6 @@ export function Layout({
             <span>
               Konfiguration <code>{shell.configHash.slice(0, 12)}</code>
             </span>
-            <a href="/datenschutz">Datenschutz</a>
-            <a href="/impressum">Impressum</a>
-            <a href="/privacy">Privacy</a>
-            <a href="/legal-notice">Legal notice</a>
           </footer>
         </div>
       </body>
@@ -147,9 +136,9 @@ export function ErrorPage({
   const [, href, name] = tabs.find(([page]) => page === active) ?? tabs[0] ?? ["", "/", ""];
   return (
     <Layout
-      title="Nicht gespeichert"
+      title="Nicht ausgeführt"
       active={active}
-      lede="Es wurde nichts verworfen."
+      lede="Es hat sich nichts geändert."
       shell={shell}
     >
       <Alert title="Das ging nicht">

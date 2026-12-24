@@ -1,6 +1,6 @@
 import type { Config } from "../../config/index.js";
-import { type Batch, PAUSE_AT, type Standing } from "../../pipeline/archive.js";
-import type { HistoryRow, LinkRun, OpenWork, Shell } from "../model.js";
+import type { Batch, Standing } from "../../pipeline/archive.js";
+import type { HistoryRow, LinkRun, Shell } from "../model.js";
 import { count, dateText, explain, technical } from "../text.js";
 import { Alert, Cells, Empty, Facts, Ledger, Part } from "./components.js";
 import { Steps, stepNames } from "./history.js";
@@ -9,7 +9,6 @@ import { type ServiceState, Services } from "./settings.js";
 
 export interface OverviewData {
   shell: Shell;
-  work: OpenWork;
   batch?: Batch;
   running?: HistoryRow;
   recent: HistoryRow[];
@@ -18,23 +17,22 @@ export interface OverviewData {
   trouble?: { reason: string; since: string; next: string; n: number };
   services: ServiceState[];
   polling: boolean;
+  today: number;
 }
 const DAY = 86_400_000;
 const standings: { key: Standing; name: string; fill: string; href: string }[] = [
   { key: "fertig", name: "Fertig", fill: "done", href: "/verlauf?stand=fertig" },
-  { key: "dir", name: "Bei dir", fill: "you", href: "/pruefen" },
   { key: "laeuft", name: "In Arbeit", fill: "work", href: "/verlauf?stand=laeuft" },
   { key: "text", name: "Wartet auf Text", fill: "ocr", href: "/verlauf?stand=text" },
   { key: "fehler", name: "Fehlgeschlagen", fill: "fail", href: "/verlauf?stand=fehler" },
-  { key: "offen", name: "Noch nicht bearbeitet", fill: "todo", href: "#h-altbestand" },
+  { key: "offen", name: "Noch nicht bearbeitet", fill: "todo", href: "/verlauf?stand=offen" },
 ];
 const notes: Record<Standing, string> = {
   fertig: "alles Lesbare steht in Paperless",
-  dir: "wartet auf deine Entscheidung",
   laeuft: "läuft oder ist eingeplant",
   text: "Mistral hat sie noch nicht gelesen",
   fehler: "kommt ohne dich nicht weiter",
-  offen: "Altbestand, siehe unten",
+  offen: "Altbestand, startest du selbst",
 };
 function Stock({ shell }: { shell: Shell }) {
   const { counts, total } = shell;
@@ -78,61 +76,23 @@ function Stock({ shell }: { shell: Shell }) {
 }
 function Backfill({ shell, batch }: { shell: Shell; batch?: Batch }) {
   const open = shell.counts.offen;
-  const active = batch && batch.open > 0 ? batch : undefined;
+  if (!open && !batch?.open) return null;
   return (
     <Part
       id="altbestand"
       title="Altbestand"
-      note="Dokumente, die der Dienst noch nie bearbeitet hat. Er nimmt den Text, der in Paperless steht. Soll Mistral ihn neu lesen, wähle dort vorher „Erneut verarbeiten“."
+      note="Neue Dokumente bearbeitet der Dienst von selbst, alte erst, wenn du sie startest."
     >
       <div class="part-body">
         <p>
-          {open
-            ? `${count(open, "Dokument ist", "Dokumente sind")} noch nicht bearbeitet.`
-            : "Der Dienst hat jedes Dokument schon einmal bearbeitet."}{" "}
-          {active?.paused &&
-            "Der Stapel pausiert, bis weniger Dokumente auf deine Entscheidung warten."}
+          {count(open, "Dokument ist", "Dokumente sind")} noch nicht bearbeitet.
+          {batch && batch.open > 0 && ` Gerade läuft: ${batch.finished} von ${batch.size} fertig.`}
         </p>
-        {active && (
-          <>
-            <Facts
-              className="factrow"
-              of={[
-                ["Laufender Stapel", `${active.finished} von ${active.size} bearbeitet`],
-                ["Gestartet", dateText(active.started)],
-                ["Pausiert von selbst", `ab ${PAUSE_AT} Dokumenten bei dir`],
-              ]}
-            />
-            <form class="actions" method="post" action="/altbestand/anhalten">
-              <button class="btn" type="submit" id="stapel-anhalten">
-                Stapel anhalten
-              </button>
-              <p class="actions-note">Was schon läuft, wird noch fertig.</p>
-            </form>
-          </>
-        )}
-        {!active && open > 0 && (
-          <form class="actions" method="post" action="/altbestand/starten">
-            {[25, 100, open]
-              .filter((size, index) => index === 2 || size < open)
-              .map((size, index, all) => (
-                <button
-                  key={size}
-                  id={`stapel-${index}`}
-                  class={index ? "btn" : "btn btn-primary"}
-                  type="submit"
-                  name="anzahl"
-                  value={size}
-                >
-                  {index === all.length - 1 ? `Alle ${size} bearbeiten` : `${size} bearbeiten`}
-                </button>
-              ))}
-            <p class="actions-note">
-              Die neuesten zuerst. Neue Dokumente haben immer Vorrang. Ab {PAUSE_AT} Dokumenten bei
-              dir pausiert der Stapel.
-            </p>
-          </form>
-        )}
+        <div class="actions">
+          <a class="btn" id="altbestand-link" href="/einstellungen#h-altbestand">
+            Altbestand steuern
+          </a>
+        </div>
       </div>
     </Part>
   );
@@ -171,7 +131,7 @@ function Recent({ rows, shell }: { rows: HistoryRow[]; shell: Shell }) {
 function linkResult(run?: LinkRun) {
   if (!run) return "steht noch aus";
   const { report, job } = run;
-  if (report) return `${report.linked} verknüpft, ${report.held} bei dir`;
+  if (report) return `${report.linked} verknüpft, ${report.rejected} passten nicht`;
   return technical(job.last_error);
 }
 function Links({ link, config }: { link?: LinkRun; config: Config["documentLinks"] }) {
@@ -181,7 +141,7 @@ function Links({ link, config }: { link?: LinkRun; config: Config["documentLinks
     <Part
       id="linkjob"
       title="Verknüpfungen"
-      note="Verbindet Dokumente, die dieselbe Nummer nennen. Läuft für sich und ohne KI."
+      note="Verbindet Dokumente, die dieselbe Nummer nennen und zusammengehören."
     >
       <div class="part-body">
         {config.enabled ? (
@@ -210,38 +170,40 @@ function Links({ link, config }: { link?: LinkRun; config: Config["documentLinks
     </Part>
   );
 }
-function headline({ shell, work }: OverviewData): { title: string; lede: string } {
-  if (shell.decisions)
-    return {
-      title:
-        shell.decisions === 1
-          ? "1 Entscheidung wartet auf dich"
-          : `${shell.decisions} Entscheidungen warten auf dich`,
-      lede: `Die älteste seit ${dateText(work.oldest, false)}.`,
-    };
-  if (!shell.total)
+function headline(shell: Shell): { title: string; lede: string } {
+  const { counts, total } = shell;
+  if (!total)
     return { title: "Willkommen", lede: "Der Dienst liest gerade ein, was in Paperless liegt." };
-  if (shell.counts.fehler)
+  if (counts.fehler)
     return {
       title: "Einige Dokumente hängen",
-      lede: `${count(shell.counts.fehler, "Dokument kommt", "Dokumente kommen")} ohne dich nicht weiter.`,
+      lede: `${count(counts.fehler, "Dokument kommt", "Dokumente kommen")} nicht von selbst weiter.`,
     };
-  return { title: "Nichts zu tun", lede: "Kein Dokument wartet auf dich." };
+  const working = counts.laeuft + counts.text;
+  if (working)
+    return {
+      title: "Der Dienst arbeitet",
+      lede: `${count(working, "Dokument ist", "Dokumente sind")} in Arbeit. Du musst nichts tun.`,
+    };
+  return {
+    title: counts.offen ? "Gerade nichts zu tun" : "Alles erledigt",
+    lede: "Neue Dokumente bearbeitet der Dienst von selbst.",
+  };
 }
 export function OverviewPage({ data, notice }: { data: OverviewData; notice?: string }) {
-  const { shell, work, running, trouble } = data;
+  const { shell, running, trouble } = data;
   const problem = trouble && explain(trouble.reason);
   return (
     <Layout
-      {...headline(data)}
+      {...headline(shell)}
       active="uebersicht"
       shell={shell}
       notice={notice}
       refresh
       action={
-        shell.decisions > 0 && (
-          <a class="btn btn-primary" id="jetzt-pruefen" href="/pruefen">
-            Jetzt prüfen
+        shell.counts.fehler > 0 && (
+          <a class="btn btn-primary" id="fehler-ansehen" href="/verlauf?stand=fehler">
+            Ansehen
           </a>
         )
       }
@@ -249,9 +211,8 @@ export function OverviewPage({ data, notice }: { data: OverviewData; notice?: st
         <Facts
           className="infoblock"
           of={[
-            ["Neue Namen", work.proposals.length],
-            ["Dokumente mit offenen Feldern", work.documents.size],
-            ["Verknüpfungen", work.links.length],
+            ["Heute fertig", data.today],
+            ["Altbestand offen", shell.counts.offen],
             ["Stand", dateText(shell.synced)],
           ]}
         />

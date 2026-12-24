@@ -1,10 +1,10 @@
 import type { Child } from "hono/jsx";
 import type { Config } from "../../config/index.js";
 import type { Catalog, Entity } from "../../paperless/client.js";
-import { PAUSE_AT } from "../../pipeline/archive.js";
+import type { Batch } from "../../pipeline/archive.js";
 import { openKinds } from "../../pipeline/fields.js";
 import type { Shell } from "../model.js";
-import { dateText } from "../text.js";
+import { count, dateText } from "../text.js";
 import { Cells, Empty, Facts, Ledger, Mark, Part } from "./components.js";
 import { Layout } from "./layout.js";
 
@@ -84,7 +84,7 @@ function Fields({ config, catalog }: { config: Config; catalog: Catalog }) {
   const all = "jedes Dokument";
   const rows: string[][] = [
     ["Dokumenttyp", `Auswahl aus ${catalog.document_types.length}`, "Auswahlmodell", all],
-    ["Absender", `Auswahl aus ${catalog.correspondents.length}`, "Auswahlmodell", all],
+    ["Absender", `Suche in ${catalog.correspondents.length}`, "Lesemodell", all],
     ["Tags", `Auswahl aus ${catalog.tags.length}`, "Auswahlmodell", all],
     ["Speicherpfad", `Auswahl aus ${catalog.storage_paths.length}`, "Auswahlmodell", all],
     ["Titel", "Text", "Lesemodell", all],
@@ -111,25 +111,95 @@ function Fields({ config, catalog }: { config: Config; catalog: Catalog }) {
 }
 const ruleHeadings = ["Fall", "Was passiert"];
 const rules = [
-  ["Auswahl, bei der das Modell sicher genug ist", "wird geschrieben"],
+  ["Auswahl, bei der das Auswahlmodell sicher genug ist", "wird geschrieben"],
   ["Gelesener Wert, der wörtlich im Text steht und zum Feld passt", "wird geschrieben"],
-  ["Wert nicht wörtlich im Text, oder die Gegenprüfung ist unsicher", "wartet unter Prüfen"],
-  ["In Paperless steht schon ein Wert von dir", "wartet unter Prüfen, wird nie überschrieben"],
-  ["Kein vorhandener Typ oder Absender passt", "zweite Prüfung, danach entscheidest du"],
+  ["Unsicherer Wert, oder in Paperless steht etwas anderes", "das Prüfmodell entscheidet"],
+  ["Kein vorhandener Typ oder Absender passt", "das Prüfmodell sucht nach und legt ihn sonst an"],
+  ["Auch das Prüfmodell ist unsicher", "in Paperless bleibt, was dort steht"],
+  ["Du hast einen Wert nach dem Dienst geändert", "dein Wert bleibt immer stehen"],
   ["Mistral kann gerade nicht lesen", "Dokument wartet, es gibt keine andere Texterkennung"],
   ["Ein Dienst antwortet nicht", "Dokument wartet und wird von selbst weiter versucht"],
 ];
+/** Try single documents first, then release the rest. */
+function OldDocuments({ shell, batch }: { shell: Shell; batch?: Batch }) {
+  const open = shell.counts.offen;
+  if (batch && batch.open > 0)
+    return (
+      <div class="part-body">
+        <Facts
+          className="factrow"
+          of={[
+            ["Läuft gerade", `${batch.finished} von ${batch.size} fertig`],
+            ["Gestartet", dateText(batch.started)],
+            ["Danach noch offen", open],
+          ]}
+        />
+        <form class="actions" method="post" action="/altbestand/anhalten">
+          <a class="btn btn-primary" href="/verlauf">
+            Ergebnisse ansehen
+          </a>
+          <button class="btn" type="submit">
+            Anhalten
+          </button>
+          <p class="actions-note">Was schon läuft, wird noch fertig.</p>
+        </form>
+      </div>
+    );
+  if (!open)
+    return (
+      <div class="part-body">
+        <p>Alle Dokumente sind bearbeitet.</p>
+      </div>
+    );
+  return (
+    <div class="part-body">
+      <p>
+        {count(open, "Dokument ist", "Dokumente sind")} noch nicht bearbeitet. Probiere erst
+        einzelne aus und sieh dir im Verlauf an, was geschrieben wurde.
+      </p>
+      <form class="actions" method="post" action="/altbestand/starten">
+        <button class="btn btn-primary" type="submit" name="anzahl" value="1">
+          Nächstes Dokument
+        </button>
+        {open > 10 && (
+          <button class="btn" type="submit" name="anzahl" value="10">
+            Nächste 10
+          </button>
+        )}
+        <a class="btn" href="/verlauf?stand=offen">
+          Selbst aussuchen
+        </a>
+      </form>
+      <details class="applied">
+        <summary>Alle freigeben</summary>
+        <form class="actions" method="post" action="/altbestand/starten">
+          <button class="btn" type="submit" name="anzahl" value={open}>
+            Alle {open} bearbeiten
+          </button>
+          <p class="actions-note">
+            Mistral liest dafür jedes Dokument neu und berechnet jede Seite. Vorhandene Werte werden
+            korrigiert. Was vorher da stand, zeigt der Verlauf.
+          </p>
+        </form>
+      </details>
+    </div>
+  );
+}
 const percent = (value: number) => `${Math.round(value * 100)} Prozent`;
 export function SettingsPage({
   config,
   catalog,
   shell,
   services,
+  batch,
+  notice,
 }: {
   config: Config;
   catalog?: Catalog;
   shell: Shell;
   services: ServiceState[];
+  batch?: Batch;
+  notice?: string;
 }) {
   const { thresholds } = config.decision;
   return (
@@ -137,7 +207,8 @@ export function SettingsPage({
       title="Einstellungen"
       active="einstellungen"
       shell={shell}
-      lede="Nur zum Lesen. Geändert wird die Konfigurationsdatei, danach startet der Dienst neu."
+      notice={notice}
+      lede="Hier startest du den Altbestand. Alles andere steht in der Konfigurationsdatei."
       summary={
         <Facts
           className="infoblock"
@@ -153,6 +224,13 @@ export function SettingsPage({
         />
       }
     >
+      <Part
+        id="altbestand"
+        title="Altbestand"
+        note="Dokumente aus der Zeit vor diesem Dienst. Neue bearbeitet er von selbst."
+      >
+        <OldDocuments shell={shell} batch={batch} />
+      </Part>
       <Part
         id="services"
         title="Dienste"
@@ -171,7 +249,7 @@ export function SettingsPage({
           <Empty title="Die Felder lassen sich gerade nicht abrufen." />
         )}
       </Part>
-      <Part id="rules" title="Wann geschrieben und wann gefragt wird">
+      <Part id="rules" title="Wer entscheidet">
         <Ledger headings={ruleHeadings}>
           {rules.map(([rule, effect]) => (
             <tr key={rule}>
@@ -185,10 +263,9 @@ export function SettingsPage({
         <Facts
           className="factrow"
           of={[
-            ["Typ und Absender", `ab ${percent(thresholds.documentType)}`],
+            ["Dokumenttyp", `ab ${percent(thresholds.documentType)}`],
             ["Tags", `ab ${percent(thresholds.tag)}`],
             ["Gegenprüfung", `ab ${percent(thresholds.semanticCheck)}`],
-            ["Altbestand pausiert", `ab ${PAUSE_AT} Dokumenten bei dir`],
           ]}
         />
       </Part>

@@ -3,14 +3,13 @@ paperless:
   url: http://paperless:8000
   externalUrl: https://paperless.example.org
   requestTimeoutMs: 30000
-# Chooses among existing types, senders, tags, paths and options.
+# Chooses among existing types, tags, paths and options.
 decision:
   url: https://openrouter.ai/api/v1/decisions
   model: google/gemini-decision-2
   # How sure the model must be before a value is written. Check them with `calibrate`.
   thresholds:
     documentType: 0.9
-    correspondent: 0.9
     storagePath: 0.9
     tag: 0.9
     customField: 0.9
@@ -19,14 +18,16 @@ llm:
   defaultProvider: cloud
   cloud:
     baseUrl: https://api.openai.com/v1
+    # Reads the documents and searches the sender. A small model is enough.
     model: gpt-6.1-terra
+    # Decides about new types and senders, corrections and doubtful values.
+    checkModel: gpt-6.3-astra
   local:
     baseUrl: http://aibox:8080/v1
     model: local-model
   maxJsonRepairRetries: 1
 tags:
   requested: ai:requested
-  review: ai:review
   failed: ai:failed
   # What a tag means, for tags whose name does not say it.
   curated:

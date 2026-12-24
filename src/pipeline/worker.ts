@@ -1,8 +1,8 @@
 import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
 import { HttpError, id, json, NetworkError, now } from "../util.js";
-import { continueWaiting, serviceTags } from "./apply.js";
-import { BACKFILL, backfillMayRun, syncArchive } from "./archive.js";
+import { serviceTags } from "./apply.js";
+import { BACKFILL, mayReadMore, syncArchive } from "./archive.js";
 import type { Context } from "./context.js";
 import { metadata, UnreadableText } from "./metadata.js";
 import { tendOcrQueue, waitingForText } from "./ocrQueue.js";
@@ -19,12 +19,12 @@ export function recoverLeases(ctx: Context) {
     )
     .run(now(), now());
 }
-/** Takes the oldest job. Old documents come last, and only while few of them wait for a person. */
+/** Takes the oldest job. Old documents come last, and only while few of them wait for Mistral. */
 export function claim(ctx: Context, owner: string): Job | undefined {
   return ctx.db
     .transaction(() => {
       const old = `idempotency_key LIKE '${BACKFILL}%'`;
-      const allowed = backfillMayRun(ctx) ? "" : `AND NOT ${old}`;
+      const allowed = mayReadMore(ctx) ? "" : `AND NOT (${old} AND state='queued')`;
       const job = ctx.db
         .prepare(
           `SELECT * FROM jobs WHERE stage='metadata' AND state IN ('queued','retry_wait') AND (next_attempt_at IS NULL OR next_attempt_at<=?) ${allowed} ORDER BY ${old},created_at LIMIT 1`,
@@ -80,16 +80,10 @@ export class Worker {
     if (left) return this.markFailed(left);
     const active = this.ctx.db
       .prepare(
-        "SELECT * FROM jobs WHERE doc_id=? AND stage='metadata' AND state IN ('queued','running','retry_wait','waiting')",
+        "SELECT 1 FROM jobs WHERE doc_id=? AND stage='metadata' AND state IN ('queued','running','retry_wait')",
       )
-      .get(doc.id) as Job | undefined;
-    if (active && active.state !== "waiting") return;
-    // Tagging a waiting document again asks for a fresh start.
-    if (active)
-      updateJob(this.ctx.db, active.id, {
-        state: "failed",
-        last_error: "Replaced by a new request",
-      });
+      .get(doc.id);
+    if (active) return;
     enqueue(this.ctx.db, doc.id, "metadata", `metadata:${doc.id}:${id()}`, this.ctx.configHash);
   }
   async discover() {
@@ -110,15 +104,6 @@ export class Worker {
       await waitingForText(this.ctx),
       requested.filter((doc) => !hasText(doc)),
     );
-    await this.resumeWaiting();
-  }
-  /** Notices decisions that were made in Paperless instead of the review. */
-  private async resumeWaiting() {
-    const waiting = this.ctx.db
-      .prepare("SELECT doc_id FROM jobs WHERE stage='metadata' AND state='waiting' LIMIT 500")
-      .all() as { doc_id: number }[];
-    const documents = await this.ctx.paperless.listByIds(waiting.map(({ doc_id }) => doc_id));
-    for (const doc of documents) continueWaiting(this.ctx, doc);
   }
   private extendLease(job: Job) {
     const { leaseDurationMs } = this.ctx.config.polling;

@@ -48,104 +48,35 @@ export function valueText(value: unknown, field: string, kind?: OpenKind): strin
   return raw;
 }
 
-interface Checks {
-  humanConflict?: boolean;
-  candidatePassed?: boolean;
-  typeValid?: boolean;
-  grounded?: boolean;
-  valueInQuote?: boolean;
-  semantic?: { value: boolean; confidence: number };
-  threshold?: number;
-  reason?: string;
-}
 const percent = (value: number) => `${Math.round(value * 100)} Prozent`;
-const reasons: Record<string, string> = {
-  "Date is later than the import":
-    "Das Datum liegt nach dem Eingang des Dokuments und kann nicht stimmen.",
-  "Only the second check chose this entry":
-    "Nur die zweite Prüfung hat diesen Eintrag gewählt, die erste war sich nicht sicher.",
-  "Two checks agree":
-    "Beide Prüfungen wählen diesen Eintrag, die Textstelle ließ sich aber nicht bestätigen.",
-  "The document does not say enough": "Aus dem Dokument geht das nicht hervor. Bitte wähle selbst.",
-  "Unknown entry": "Die Prüfung nannte einen Eintrag, den es nicht gibt. Bitte wähle selbst.",
-  "No answer": "Die Prüfung gab keine Antwort. Bitte wähle selbst.",
-};
-const namedReasons: [RegExp, (name: string) => string][] = [
-  [
-    /^You decided this for (.+)$/,
-    (name) =>
-      `Für „${name}“ hast du schon einmal diesen Eintrag gewählt. Die Textstelle ließ sich aber nicht bestätigen.`,
-  ],
-  [
-    /^The document says (.+)$/,
-    (name) => `Im Dokument steht „${name}“. Der Eintrag in Paperless heißt etwas anders.`,
-  ],
-  [
-    /^You rejected the name (.+) before$/,
-    (name) => `Den Namen „${name}“ hast du schon einmal abgelehnt. Bitte wähle selbst.`,
-  ],
-];
 export const technical = (message: string | null) =>
   message ? `Technische Meldung: ${message}` : "ohne nähere Angabe";
-function reasonText(reason: string) {
-  for (const [pattern, text] of namedReasons) {
-    const name = pattern.exec(reason)?.[1];
-    if (name) return text(name);
-  }
-  return reasons[reason] ?? technical(reason);
+interface Checks {
+  kind?: OpenKind;
+  displayValue?: string;
+  created?: boolean;
+  previousName?: string;
 }
-/** One sentence that says why a value was not written. */
-export function whyHeld(change: Change): string {
-  const checks = parseJson<Checks>(change.check_results_json, {});
-  if (change.status === "failed")
-    return "Paperless hat das Schreiben nicht bestätigt. Sieh dir das Dokument an, bevor du entscheidest.";
-  if (
-    checks.humanConflict &&
-    ["null", "false", '""'].includes(change.original_value_json ?? "null")
-  )
-    return "Der Dienst hatte das schon einmal eingetragen, und in Paperless wurde es wieder entfernt.";
-  if (checks.humanConflict)
-    return "In Paperless steht schon ein anderer Wert. Den überschreibt der Dienst nie von selbst.";
-  if (checks.reason) return reasonText(checks.reason);
-  if (checks.typeValid === false) return "Der Wert passt nicht zur Art des Feldes.";
-  if (checks.grounded === false) return "Die Textstelle steht so nicht im Dokument.";
-  if (checks.valueInQuote === false) return "Der Wert steht nicht in der genannten Textstelle.";
-  if (checks.semantic)
-    return "Die Gegenprüfung ist nicht sicher, ob das der richtige von mehreren Werten ist.";
-  return "Die Auswahl war nicht sicher genug.";
+const checksOf = (change: Change) => parseJson<Checks>(change.check_results_json, {});
+/** What was written, by its name if it stands for an entry in Paperless. */
+export function newText(change: Change): string {
+  const { displayValue, kind, created } = checksOf(change);
+  const value = parseJson<unknown>(change.proposed_value_json, null);
+  const text = displayValue ?? valueText(value, change.field_name, kind);
+  return created ? `${text} (neu angelegt)` : text;
 }
-export interface CheckLine {
-  passed: boolean;
-  title: string;
-  detail?: string;
-}
-export function checkLines(change: Change): CheckLine[] {
-  const checks = parseJson<Checks>(change.check_results_json, {});
-  const lines: CheckLine[] = [];
-  if (checks.grounded !== undefined)
-    lines.push({ passed: checks.grounded, title: "Textstelle wörtlich gefunden" });
-  if (checks.typeValid !== undefined)
-    lines.push({ passed: checks.typeValid, title: "Passt zur Art des Feldes" });
-  if (checks.valueInQuote !== undefined)
-    lines.push({ passed: checks.valueInQuote, title: "Wert steht in der Textstelle" });
-  if (checks.semantic)
-    lines.push({
-      passed: checks.semantic.value && checks.candidatePassed === true,
-      title: "Gegenprüfung der Bedeutung",
-      detail: `${percent(checks.semantic.confidence)} für ${checks.semantic.value ? "richtig" : "falsch"}`,
-    });
-  if (change.confidence !== null && checks.threshold !== undefined)
-    lines.push({
-      passed: change.confidence >= checks.threshold,
-      title: "Sicherheit der Auswahl",
-      detail: `${percent(change.confidence)}, nötig sind ${percent(checks.threshold)}`,
-    });
-  return lines;
-}
+/** What a value is based on. */
 export function sourceText(change: Change): string {
   if (change.evidence_quote) return `„${change.evidence_quote.replace(/\s+/g, " ").trim()}“`;
   if (change.confidence !== null) return `Auswahl, ${percent(change.confidence)}`;
-  return "zusammengefasst aus dem Dokument";
+  return "aus dem ganzen Dokument";
+}
+/** What Paperless had before. */
+export function previousText(change: Change): string {
+  const { previousName, kind } = checksOf(change);
+  const original = parseJson<unknown>(change.original_value_json, null);
+  if (original === false) return "nicht gesetzt";
+  return previousName ?? valueText(original, change.field_name, kind);
 }
 
 const services: Record<string, string> = {
@@ -174,9 +105,9 @@ export function explain(raw: string): { title: string; text: string } {
 }
 const messages: [RegExp, string, string][] = [
   [
-    /found no text|OCR blank/,
-    "Mistral hat gelesen, aber keine Schrift gefunden",
-    "Vermutlich eine leere Seite oder ein Foto. Sieh dir den Scan an. Ohne Text gilt das Dokument als fertig, seine Felder bleiben leer.",
+    /Paperless did not store/,
+    "Paperless hat einen Wert nicht gespeichert",
+    "Drei Versuche sind gescheitert. Im Paperless-Log steht meist der Grund.",
   ],
   [
     /budget is used up/,

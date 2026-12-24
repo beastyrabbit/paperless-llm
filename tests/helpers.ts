@@ -23,7 +23,7 @@ export function testConfig(edit?: (config: Config) => void) {
   const { config } = parseConfig({
     paperless: { url: "http://paperless.test" },
     llm: {
-      cloud: { baseUrl: "http://cloud.test/v1", model: "fixture" },
+      cloud: { baseUrl: "http://cloud.test/v1", model: "fixture", checkModel: "fixture-check" },
       local: { baseUrl: "http://local.test/v1", model: "fixture-local" },
     },
     decision: { url: "http://decision.test/v1/decisions", model: "google/gemini-decision-2" },
@@ -42,6 +42,7 @@ export function document(id = 1, values: Partial<PaperlessDocument> = {}): Paper
     created: "2026-11-21",
     original_file_name: "scan.pdf",
     page_count: 2,
+    mime_type: "application/pdf",
     tags: [10, 99],
     ...values,
   });
@@ -50,7 +51,10 @@ interface DecisionRequest {
   questions: Record<string, DecisionQuestion>;
 }
 interface LlmRequest {
-  messages: { content: string }[];
+  model: string;
+  messages: { role: string; content: string; tool_calls?: unknown[] }[];
+  tools?: { function: { name: string } }[];
+  tool_choice?: "required" | { function: { name: string } };
   response_format: {
     json_schema: {
       name: string;
@@ -58,6 +62,7 @@ interface LlmRequest {
     };
   };
 }
+export type ToolUse = [name: string, input: unknown];
 /** Lets tests name a field by its description instead of its position. */
 function byKey(schema: LlmRequest["response_format"]["json_schema"]["schema"], given = {}) {
   const keys = Object.entries(schema.properties);
@@ -107,11 +112,18 @@ export class Fixture {
     if (question.type === "choice") return [Object.keys(question.criteria)[0] ?? ""];
     return question.instructions.startsWith("Does the tag") ? 0.01 : 0.99;
   };
-  /** Answers of the language model by schema name. A string is sent as it is. */
+  /** Answers of the language models by schema name. A string is sent as it is. */
   llm: Record<string, (input: Record<string, unknown>) => unknown> = {
     document_fields: () => ({}),
-    catalog_check: () => ({}),
+    field_check: () => ({}),
+    document_type: () => ({ decision: "unclear", id: null, name: null }),
+    document_link: () => ({ belong_together: true }),
   };
+  /** Tool calls of one search for the sender, in order. The last one is repeated. */
+  sender: (role: "normal" | "check", input: Record<string, unknown>) => ToolUse[] = () => [
+    ["search_senders", { query: "Acme" }],
+    ["answer", { decision: "existing", id: 1, name: null, quote: "Acme GmbH" }],
+  ];
   pageSize = 100;
   readonly request: typeof fetch = vi.fn(async (input, init = {}) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
@@ -224,13 +236,13 @@ export class Fixture {
     };
   }
   /** Fills every field the test does not mention with the answer "not in the document". */
-  private answerLlm({ messages, response_format }: LlmRequest) {
+  private answerLlm(request: LlmRequest) {
+    const { messages, response_format } = request;
+    if (request.tools) return this.useTool(request);
     const { name, schema } = response_format.json_schema;
     const given = this.llm[name]?.(JSON.parse(messages[1]?.content ?? "{}"));
     const absent = (key: string) => {
       if (key === "title") return null;
-      if (name === "catalog_check")
-        return { decision: "unclear", id: null, name: null, quote: null };
       return { value: null, quote: null };
     };
     const content =
@@ -245,6 +257,22 @@ export class Fixture {
       usage: { prompt_tokens: 100, completion_tokens: 30 },
     };
   }
+  private useTool({ model, messages }: LlmRequest) {
+    const uses = this.sender(
+      model.endsWith("check") ? "check" : "normal",
+      JSON.parse(messages[1]?.content ?? "{}"),
+    );
+    const round = messages.filter(({ role }) => role === "assistant").length;
+    const use = uses[Math.min(round, uses.length - 1)];
+    const tool_calls = use && [
+      {
+        id: `call-${round}`,
+        type: "function",
+        function: { name: use[0], arguments: JSON.stringify(use[1]) },
+      },
+    ];
+    return { choices: [{ finish_reason: "tool_calls", message: { content: null, tool_calls } }] };
+  }
   readonly ctx: Context;
   constructor(edit?: (config: Config) => void) {
     const loaded = testConfig(edit);
@@ -255,6 +283,20 @@ export class Fixture {
       decisions: new DecisionClient(loaded.config.decision, "fixture-decision", this.request),
       llm: new LlmClient(loaded.config.llm, { llmApiKey: "fixture-llm" }, this.request),
     };
+    this.newSince("2026-01-01T00:00:00Z");
+  }
+  /** Documents from before this moment are old, so Mistral has to read them again. */
+  newSince(time: string) {
+    this.db.prepare("INSERT OR REPLACE INTO service_state VALUES('new_since',?)").run(time);
+  }
+  /** Requests to the language model for one answer or tool loop. */
+  asked(name: string) {
+    return this.providerCalls("cloud.test")
+      .map(({ body }) => body as LlmRequest)
+      .filter(
+        ({ response_format, tools }) =>
+          (tools ? "sender" : response_format.json_schema.name) === name,
+      );
   }
   providerCalls(host: string) {
     return this.calls.filter((call) => call.url.host === host);

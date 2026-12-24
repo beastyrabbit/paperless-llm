@@ -19,6 +19,7 @@ export const documentSchema = z
     custom_fields: z.array(customValueSchema).default([]),
     page_count: z.number().int().positive().nullable().optional(),
     original_file_name: z.string().nullable().optional(),
+    mime_type: z.string().nullable().optional(),
   })
   .passthrough();
 export const entitySchema = z
@@ -166,6 +167,9 @@ export class PaperlessClient {
   /** Queues another OCR attempt. The answer does not say whether the attempt succeeds. */
   async reprocess(id: number) {
     await this.call("/documents/reprocess/", "POST", { documents: [id], remote_ocr: true });
+  }
+  async setText(id: number, content: string) {
+    await this.call(`/documents/${id}/`, "PATCH", { content });
   }
   async getDocument(id: number) {
     return documentSchema.parse(await this.call(`/documents/${id}/`));

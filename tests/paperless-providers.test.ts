@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { LlmClient } from "../src/providers/llm.js";
+import { LlmClient, type Role } from "../src/providers/llm.js";
 import { Fixture, respond } from "./helpers.js";
 
 let fixture: Fixture;
@@ -108,14 +108,14 @@ describe("decision model", () => {
 });
 describe("OpenAI-compatible structured answers", () => {
   const schema = z.strictObject({ value: z.number().nullable() });
-  const run = (route?: "cloud" | "local", client = fixture.ctx.llm) =>
-    client.structured("answer", schema, "system", "{}", route);
+  const run = (role?: Role, client = fixture.ctx.llm) =>
+    client.structured("answer", schema, "system", "{}", role);
   it("sends a strict schema and repairs an answer at most once", async () => {
     fixture = new Fixture();
     const answers = ["not json", '{"value":42}', '{"value":"x"}', '{"other":1}', '{"value":1}'];
     fixture.llm.answer = () => answers.shift();
     const account = vi.fn();
-    expect(await run("cloud", fixture.ctx.llm.withAccounting(account))).toEqual({ value: 42 });
+    expect(await run("normal", fixture.ctx.llm.withAccounting(account))).toEqual({ value: 42 });
     expect(account).toHaveBeenCalledTimes(2);
     expect(fixture.calls[1]?.body).toMatchObject({
       response_format: {
@@ -137,12 +137,91 @@ describe("OpenAI-compatible structured answers", () => {
     fixture.fail = () => respond({ choices: [choice] });
     await expect(run()).rejects.toThrow(message);
   });
-  it("routes locally without a cloud key and rejects missing cloud credentials", async () => {
+  it("uses the stronger model for checks, and the normal one without it", async () => {
+    fixture = new Fixture();
+    fixture.llm.answer = () => ({ value: 1 });
+    await run("check");
+    const { cloud, ...rest } = fixture.ctx.config.llm;
+    const plain = { ...rest, cloud: { baseUrl: cloud.baseUrl, model: "only" } };
+    await run("check", new LlmClient(plain, { llmApiKey: "x" }, fixture.request));
+    const models = fixture.calls.map(({ body }) => (body as { model: string }).model);
+    expect(models).toEqual(["fixture-check", "only"]);
+  });
+  it("uses the local server without a cloud key and rejects missing cloud credentials", async () => {
     fixture = new Fixture();
     fixture.llm.answer = () => ({ value: 42 });
-    const client = new LlmClient(fixture.ctx.config.llm, {}, fixture.request);
-    expect(await run("local", client)).toEqual({ value: 42 });
+    const { llm } = fixture.ctx.config;
+    const local = new LlmClient({ ...llm, defaultProvider: "local" }, {}, fixture.request);
+    expect(await run("normal", local)).toEqual({ value: 42 });
     expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
-    await expect(run("cloud", client)).rejects.toThrow("LLM_API_KEY");
+    await expect(run("normal", new LlmClient(llm, {}, fixture.request))).rejects.toThrow(
+      "LLM_API_KEY",
+    );
+  });
+});
+describe("tools", () => {
+  const tools = [
+    { name: "look", description: "Looks", parameters: z.strictObject({ at: z.string() }) },
+    { name: "answer", description: "Ends", parameters: z.strictObject({ value: z.number() }) },
+  ];
+  const run = (rounds?: number) =>
+    fixture.ctx.llm.withTools<number>(
+      tools,
+      "answer",
+      "system",
+      "{}",
+      (tool, input) =>
+        tool === "look"
+          ? { reply: `seen ${(input as { at: string }).at}` }
+          : { done: (input as { value: number }).value },
+      { rounds },
+    );
+  const bodies = () =>
+    fixture.calls.map(
+      ({ body }) => body as { messages: { role: string; content: string }[]; tool_choice: unknown },
+    );
+  it("returns results to the model until it answers", async () => {
+    fixture = new Fixture();
+    fixture.sender = () => [
+      ["look", { at: "here" }],
+      ["look", { wrong: 1 }],
+      ["other", {}],
+      ["answer", { value: 5 }],
+    ];
+    expect(await run()).toBe(5);
+    expect(fixture.calls[0]?.body).toMatchObject({
+      tool_choice: "required",
+      parallel_tool_calls: false,
+      tools: [{ type: "function", function: { name: "look", strict: true } }, {}],
+    });
+    const replies = bodies()
+      .at(-1)
+      ?.messages.filter(({ role }) => role === "tool")
+      .map(({ content }) => content);
+    expect(replies).toEqual([
+      "seen here",
+      "Error: the arguments do not match the schema",
+      "Error: there is no tool other",
+    ]);
+  });
+  it("demands the answer in the last round and then gives up", async () => {
+    fixture = new Fixture();
+    fixture.sender = () => [["look", { at: "x" }]];
+    await expect(run(3)).rejects.toThrow("requested structure");
+    expect(bodies().map(({ tool_choice }) => tool_choice)).toEqual([
+      "required",
+      "required",
+      { type: "function", function: { name: "answer" } },
+    ]);
+  });
+  it("reminds a model that answers with text", async () => {
+    fixture = new Fixture();
+    fixture.fail = () =>
+      fixture.calls.length === 1
+        ? respond({ choices: [{ message: { content: "5" } }] })
+        : undefined;
+    fixture.sender = () => [["answer", { value: 5 }]];
+    expect(await run()).toBe(5);
+    expect(bodies()[1]?.messages.at(-1)?.content).toContain("Use a tool");
   });
 });

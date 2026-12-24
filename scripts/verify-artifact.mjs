@@ -40,7 +40,7 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.ok(ready, "Built CLI did not become healthy");
-  for (const path of ["/", "/pruefen", "/verlauf", "/einstellungen", "/privacy", "/datenschutz", "/impressum", "/legal-notice"]) {
+  for (const path of ["/", "/verlauf", "/einstellungen"]) {
     const response = await fetch(base + path);
     assert.equal(response.status, 200, path);
     assert.match(response.headers.get("content-type") ?? "", /text\/html/);
@@ -50,7 +50,7 @@ try {
     version: "1.2.3", revision: "a".repeat(40),
   });
   assert.equal((await fetch(base + "/assets/styles.css")).status, 200);
-  assert.equal((await fetch(base + "/pruefen/dokumente/1", { method: "POST", headers: { Origin: "https://elsewhere.test" } })).status, 403);
+  assert.equal((await fetch(base + "/dokumente/1/bearbeiten", { method: "POST", headers: { Origin: "https://elsewhere.test" } })).status, 403);
 } finally {
   processUnderTest.kill("SIGTERM");
   const timeout = setTimeout(() => processUnderTest.kill("SIGKILL"), 5000);

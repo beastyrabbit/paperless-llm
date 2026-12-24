@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import { loadConfig, parseConfig } from "../src/config/index.js";
 import { migrate, openDb } from "../src/db/db.js";
-import { enqueue, propose, recordChange } from "../src/db/store.js";
+import { enqueue, recordChange } from "../src/db/store.js";
 import { testConfig } from "./helpers.js";
 
 describe("configuration", () => {
@@ -54,6 +54,7 @@ describe("configuration", () => {
     legacy.stagingMode = "dependency_aware";
     legacy.documentTypes = {};
     legacy.jev = { model: "jev-latest", shortlistLimit: 50 };
+    legacy.tags.review = "ai:review";
     legacy.polling.maxAttempts = 5;
     const result = parseConfig(legacy);
     expect(result.retired).toEqual([
@@ -101,7 +102,7 @@ describe("database", () => {
     expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
     expect(db.pragma("synchronous", { simple: true })).toBe(2);
     expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
-    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toHaveLength(5);
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toHaveLength(4);
     migrate(db);
     expect(db.pragma("user_version", { simple: true })).toBe(3);
     db.close();
@@ -124,8 +125,6 @@ describe("database", () => {
       INSERT INTO proposals(id,proposal_kind,entity_kind,dedup_key,payload_json,status,created_at) VALUES
         ('p1','new_entity','tag','new','{"name":"N"}','pending','t'),
         ('p2','merge','tag','merge','{}','approved','t'),
-        ('p4','new_entity','correspondent','new:correspondent:muster','{"name":"Muster e.V."}','rejected','t'),
-        ('p5','new_entity','correspondent','new:correspondent:muster e v','{"name":"Muster e-V"}','rejected','t'),
         ('p3','new_entity','correspondent','new:correspondent:n','{"name":"N GmbH"}','pending','t');
       INSERT INTO changes(id,doc_id,proposal_id,kind,field_name,status,verified_at,created_at) VALUES
         ('c1',1,'p1','document_field','tag:N','staged',NULL,'t'),
@@ -135,38 +134,14 @@ describe("database", () => {
         ('c4',NULL,'p2','entity_create','retired_entity','applied','t','t');
     `);
     migrate(db);
-    const ids = (table: string) =>
-      (db.prepare(`SELECT id FROM ${table} ORDER BY id`).all() as { id: string }[]).map(
-        (row) => row.id,
-      );
-    expect(ids("jobs")).toEqual(["j1"]);
-    expect(ids("proposals")).toEqual(["p3", "p4", "p5"]);
-    expect(ids("changes")).toEqual(["c2", "c5"]);
-    const key = db.prepare("SELECT dedup_key FROM proposals WHERE id='p3'").pluck().get();
-    expect(key).toBe("new:correspondent:n gmbh");
-    expect(db.pragma("foreign_key_check")).toEqual([]);
+    const rows = (table: string) => db.prepare(`SELECT * FROM ${table} ORDER BY id`).all();
+    // Every document is processed again. Only what Mistral has read already is not read again.
+    expect(rows("jobs")).toMatchObject([{ idempotency_key: "ocr:1", stage: "ocr", state: "done" }]);
+    expect(rows("changes")).toMatchObject([{ id: "c2", field_name: "correspondent" }]);
     expect(db.pragma("user_version", { simple: true })).toBe(3);
     recordChange(db, { docId: 2, field: "title", original: "", proposed: "New" });
     enqueue(db, 2, "metadata", "k4", "h");
-    propose(db, "tag", "another", { name: "M" });
     db.close();
-  });
-  it("refuses to upgrade while 1.0.0 still has to read documents", () => {
-    const directory = mkdtempSync(join(tmpdir(), "paperless-v2-"));
-    for (const file of ["001_core.sql", "002_runtime_state.sql"])
-      copyFileSync(join("src/db/migrations", file), join(directory, file));
-    const db = new Database(":memory:");
-    migrate(db, pathToFileURL(`${directory}/`));
-    db.exec("INSERT INTO sources(doc_id,ocr_status,updated_at) VALUES(1,'discovered','t')");
-    // While its page budget is used up, 1.0.0 knows a document only by its job.
-    db.exec(
-      "INSERT INTO jobs(id,idempotency_key,doc_id,stage,state,config_hash,created_at,updated_at) VALUES('j','k',2,'ocr','retry_wait','h','t','t')",
-    );
-    expect(() => migrate(db)).toThrow("OCR of 2 documents: 1, 2.");
-    expect(db.pragma("user_version", { simple: true })).toBe(2);
-    db.exec("UPDATE sources SET ocr_status='failed'; UPDATE jobs SET state='done'");
-    migrate(db);
-    expect(db.pragma("user_version", { simple: true })).toBe(3);
   });
   it("rolls back a broken migration transaction", () => {
     const db = openDb(":memory:");
@@ -182,13 +157,9 @@ describe("database", () => {
     expect(db.pragma("user_version", { simple: true })).toBe(3);
     db.close();
   });
-  it("deduplicates jobs and rejected proposals", () => {
+  it("deduplicates jobs", () => {
     const db = openDb(":memory:");
     const a = enqueue(db, 1, "metadata", "same", "hash");
     expect(enqueue(db, 1, "metadata", "same", "hash").id).toBe(a.id);
-    const proposal = propose(db, "correspondent", "same", { name: "Acme" });
-    db.prepare("UPDATE proposals SET status='rejected' WHERE id=?").run(proposal.id);
-    expect(propose(db, "correspondent", "same", { name: "Acme" }).status).toBe("rejected");
-    db.close();
   });
 });

@@ -1,34 +1,26 @@
 import type { Catalog, Entity, PaperlessDocument } from "../paperless/client.js";
-import type { Decision, DecisionQuestion } from "../providers/decisions.js";
+import { type Decision, type DecisionQuestion, MAX_OPTIONS } from "../providers/decisions.js";
 import type { Candidate, Context } from "./context.js";
 import { customFields, describe } from "./fields.js";
-import { normalize, options } from "./shortlist.js";
 
 export const NONE = "__NONE_FITS__";
 export const UNCLEAR = "__UNCLEAR__";
-export type NamedKind = "document_type" | "correspondent";
-/** A choice that no existing entry has settled. */
-export interface OpenChoice {
-  kind: NamedKind;
-  /** What the decision model would have picked, although it was not sure. */
-  guess?: number;
-}
+/** Two options are needed for "none of these" and "unclear". */
+const FITTING = MAX_OPTIONS - 2;
 export interface Decisions {
   readable: boolean;
   fields: Candidate[];
-  open: OpenChoice[];
-  /** Every field a question was asked about. */
-  asked: string[];
+  /** The document type the model would pick, and whether it is sure enough. */
+  type?: { guess?: number; confidence?: number; sure: boolean };
   /** The type that decided which custom fields were asked about. */
-  type?: string;
+  askedFor?: string;
 }
 interface Question {
   field: string;
   question: DecisionQuestion;
-  /** Turns the answer into a candidate, or reports that nothing existing fits. */
-  read(answer?: Decision): Candidate | OpenChoice | undefined;
+  /** Turns the answer into a value to write, if the model is sure enough. */
+  read(answer?: Decision): Candidate | undefined;
 }
-const isOpen = (result: Candidate | OpenChoice): result is OpenChoice => "kind" in result;
 
 const choice = (
   instructions: string,
@@ -42,41 +34,6 @@ const choice = (
     [UNCLEAR, "The text does not say enough to decide"],
   ]),
 });
-const label = ({ id, name }: Entity) => ({ id, label: name });
-
-export function isOwner(ctx: Context, name: string) {
-  const wanted = normalize(name);
-  return ctx.config.owner.names.some((owner) => normalize(owner) === wanted);
-}
-function senderQuestion(owners: string[]) {
-  const recipient = owners.length ? ` The recipient is usually ${owners.join(" or ")}.` : "";
-  return `Who issued or sent this document? Pick the sender, for example the company in the letterhead. The recipient is never the answer.${recipient} Prefer the unclear option over guessing.`;
-}
-function namedQuestion(ctx: Context, doc: PaperlessDocument, kind: NamedKind, entities: Entity[]) {
-  const instructions =
-    kind === "document_type"
-      ? "What type of document is this? Prefer the unclear option over guessing."
-      : senderQuestion(ctx.config.owner.names);
-  const threshold =
-    ctx.config.decision.thresholds[kind === "document_type" ? "documentType" : "correspondent"];
-  return {
-    field: kind,
-    question: choice(instructions, options(doc.content, entities).map(label)),
-    read(answer?: Decision): Candidate | OpenChoice | undefined {
-      const entity = entities.find(({ id }) => String(id) === answer?.value);
-      const passed = Boolean(entity && answer && answer.confidence >= threshold);
-      // A value Paperless already has stays, unless the model is sure of another one.
-      if (!passed) return doc[kind] === null ? { kind, guess: entity?.id } : undefined;
-      return {
-        field: kind,
-        value: entity?.id,
-        passed,
-        confidence: answer?.confidence,
-        checks: { displayValue: entity?.name, threshold },
-      };
-    },
-  };
-}
 /** A choice among fixed options for which no new option may be invented. */
 function closedQuestion(
   field: string,
@@ -90,16 +47,13 @@ function closedQuestion(
     question: choice(instructions, entries),
     read(answer) {
       const entry = entries.find(({ id }) => String(id) === answer?.value);
-      return (
-        answer &&
-        entry && {
-          field,
-          value: entry.id,
-          passed: answer.confidence >= threshold,
-          confidence: answer.confidence,
-          checks: { ...checks, displayValue: entry.label, threshold },
-        }
-      );
+      if (!answer || !entry || answer.confidence < threshold) return;
+      return {
+        field,
+        value: entry.id,
+        confidence: answer.confidence,
+        checks: { ...checks, displayValue: entry.label },
+      };
     },
   };
 }
@@ -118,9 +72,8 @@ function yesNoQuestion(
       return {
         field,
         value: true,
-        passed: true,
         confidence: answer.confidence,
-        checks: { ...checks, threshold },
+        checks,
       };
     },
   };
@@ -140,7 +93,7 @@ function tagQuestions(ctx: Context, doc: PaperlessDocument, catalog: Catalog) {
       );
     });
 }
-function customQuestions(ctx: Context, doc: PaperlessDocument, catalog: Catalog, type?: string) {
+function customQuestions(ctx: Context, catalog: Catalog, type?: string) {
   const threshold = ctx.config.decision.thresholds.customField;
   return customFields(ctx.config, catalog, type).flatMap((entity): Question[] => {
     const field = `custom:${entity.name}`;
@@ -149,61 +102,63 @@ function customQuestions(ctx: Context, doc: PaperlessDocument, catalog: Catalog,
     if (entity.data_type === "boolean")
       return [yesNoQuestion(field, `${text}: does this hold for the document?`, threshold, checks)];
     const entries = entity.extra_data?.select_options ?? [];
-    if (entity.data_type !== "select" || !entries.length) return [];
-    const offered = options(
-      doc.content,
-      entries.map((option, id) => ({ id, name: option.label })),
-    ).map(({ id }) => entries[id] as (typeof entries)[number]);
-    return [closedQuestion(field, `${text}: which option applies?`, offered, threshold, checks)];
+    if (entity.data_type !== "select" || !entries.length || entries.length > FITTING) return [];
+    return [closedQuestion(field, `${text}: which option applies?`, entries, threshold, checks)];
   });
 }
-/** Asks once for everything that is a choice among existing values. */
+/** Asks once for everything that is a choice among a manageable number of existing values. */
 export async function decide(
   ctx: Context,
   doc: PaperlessDocument,
   catalog: Catalog,
 ): Promise<Decisions> {
-  const type = catalog.document_types.find(({ id }) => id === doc.document_type);
-  const questions: Question[] = [
-    // A type that is already set decides which fields apply. It is not questioned again.
-    ...(type ? [] : [namedQuestion(ctx, doc, "document_type", catalog.document_types)]),
-    namedQuestion(
-      ctx,
-      doc,
-      "correspondent",
-      catalog.correspondents.filter(({ name }) => !isOwner(ctx, name)),
-    ),
+  const types = catalog.document_types;
+  const current = types.find(({ id }) => id === doc.document_type)?.name;
+  const { thresholds } = ctx.config.decision;
+  const questions = [
     ...tagQuestions(ctx, doc, catalog),
-    ...customQuestions(ctx, doc, catalog, type?.name),
+    ...customQuestions(ctx, catalog, current),
+    ...pathQuestion(ctx, doc, catalog),
   ];
-  if (catalog.storage_paths.length && doc.storage_path === null)
-    questions.push(
-      closedQuestion(
-        "storage_path",
-        "Which storage path does this document belong in?",
-        catalog.storage_paths
-          .slice(0, 253)
-          .map(({ id, name, path }) => ({ id, label: `${name} (${path ?? "no path"})` })),
-        ctx.config.decision.thresholds.storagePath,
-      ),
-    );
+  const asksType = types.length > 0 && types.length <= FITTING;
   const answers = await ctx.decisions.decide(doc.content, {
     readable: {
       type: "noul",
       instructions:
         "Is this text mostly readable, with real words and sentences instead of random characters?",
     },
+    ...(asksType && {
+      type: choice(
+        "What type of document is this? Prefer the unclear option over guessing.",
+        types.map(({ id, name }) => ({ id, label: name })),
+      ),
+    }),
     ...Object.fromEntries(questions.map(({ question }, index) => [`q${index}`, question])),
   });
-  const results = questions.flatMap(({ read }, index) => read(answers[`q${index}`]) ?? []);
-  const readable = answers.readable;
+  const { readable, type } = answers;
+  const guess = types.find(({ id }) => String(id) === type?.value)?.id;
   return {
     readable: !(readable?.value === "no" && readable.confidence >= 0.9),
-    fields: results.filter((result): result is Candidate => !isOpen(result)),
-    open: results.filter(isOpen),
-    asked: questions.map(({ field }) => field),
-    type: type?.name,
+    fields: questions.flatMap(({ read }, index) => read(answers[`q${index}`]) ?? []),
+    type: {
+      guess,
+      confidence: type?.confidence,
+      sure: guess !== undefined && (type?.confidence ?? 0) >= thresholds.documentType,
+    },
+    askedFor: current,
   };
+}
+function pathQuestion(ctx: Context, doc: PaperlessDocument, catalog: Catalog): Question[] {
+  const paths = catalog.storage_paths;
+  if (!paths.length || paths.length > FITTING || doc.storage_path !== null) return [];
+  return [
+    closedQuestion(
+      "storage_path",
+      "Which storage path does this document belong in?",
+      paths.map(({ id, name, path }) => ({ id, label: `${name} (${path ?? "no path"})` })),
+      ctx.config.decision.thresholds.storagePath,
+    ),
+  ];
 }
 /** Choice fields that belong to a document type found after the first request. */
 export async function decideTypeFields(
@@ -213,18 +168,12 @@ export async function decideTypeFields(
   type: string,
 ): Promise<Candidate[]> {
   const limited = (entity: Entity) => ctx.config.fields[entity.name]?.documentTypes?.includes(type);
-  const questions = customQuestions(
-    ctx,
-    doc,
-    { ...catalog, custom_fields: catalog.custom_fields.filter(limited) },
-    type,
-  );
+  const custom_fields = catalog.custom_fields.filter(limited);
+  const questions = customQuestions(ctx, { ...catalog, custom_fields }, type);
   if (!questions.length) return [];
   const answers = await ctx.decisions.decide(
     doc.content,
     Object.fromEntries(questions.map(({ question }, index) => [`q${index}`, question])),
   );
-  return questions.flatMap(
-    ({ read }, index) => (read(answers[`q${index}`]) as Candidate | undefined) ?? [],
-  );
+  return questions.flatMap(({ read }, index) => read(answers[`q${index}`]) ?? []);
 }

@@ -1,13 +1,20 @@
 import type { Standing } from "../../pipeline/archive.js";
 import type { HistoryRow, LinkRun, Shell } from "../model.js";
-import { shownValue } from "../model.js";
-import { count, dateText, explain, fieldName, sourceText, technical, valueText } from "../text.js";
+import {
+  count,
+  dateText,
+  explain,
+  fieldName,
+  newText,
+  previousText,
+  sourceText,
+  technical,
+} from "../text.js";
 import { Cells, Empty, Facts, Ledger, Mark, Part } from "./components.js";
 import { Layout } from "./layout.js";
 
 const labels: Record<Standing, string> = {
   fertig: "Fertig",
-  dir: "Bei dir",
   laeuft: "In Arbeit",
   text: "Wartet auf Text",
   fehler: "Fehlgeschlagen",
@@ -16,13 +23,12 @@ const labels: Record<Standing, string> = {
 export const isStanding = (value: string): value is Standing => value in labels;
 const marks: Record<Standing, string> = {
   fertig: "s-done",
-  dir: "s-you",
   laeuft: "s-now",
   text: "s-wait",
   fehler: "s-fail",
   offen: "s-todo",
 };
-export const stepNames = ["Text", "Auswahl", "neue Namen", "Felder", "Schreiben"];
+export const stepNames = ["Text", "Auswahl", "Typ und Absender", "Felder", "Schreiben"];
 export function Steps({ row }: { row: HistoryRow }) {
   return (
     <span class="steps" aria-hidden="true">
@@ -34,7 +40,8 @@ export function Steps({ row }: { row: HistoryRow }) {
   );
 }
 function result({ doc, job, written }: HistoryRow) {
-  if (doc.standing === "dir") return <a href={`/pruefen#doc-${doc.id}`}>wartet auf dich</a>;
+  if (doc.standing === "offen") return "noch nichts";
+  if (doc.standing === "fertig" && job?.last_error) return "kein Text zu lesen";
   if (doc.standing === "fertig")
     return `${count(written.length, "Feld", "Felder")}, ${dateText(job?.updated_at)}`;
   if (job?.state === "running") return `läuft seit ${dateText(job.updated_at)}`;
@@ -62,7 +69,7 @@ function Trouble({ row, shell }: { row: HistoryRow; shell: Shell }) {
           )}
           {failed && job.stage === "ocr" && (
             <button class="btn" type="submit" formaction={`/verlauf/${job.id}/ohne-text`}>
-              Ohne Text abschließen
+              Alten Text behalten
             </button>
           )}
           {["failed", "retry_wait"].includes(job.state) && (
@@ -75,8 +82,8 @@ function Trouble({ row, shell }: { row: HistoryRow; shell: Shell }) {
     </div>
   );
 }
-const writtenHeadings = ["Feld", "Wert", "Gelesen aus"];
-export function Written({ changes }: { changes: HistoryRow["written"] }) {
+const writtenHeadings = ["Feld", "Wert", "Vorher", "Gelesen aus"];
+function Written({ changes }: { changes: HistoryRow["written"] }) {
   return (
     <Ledger headings={writtenHeadings}>
       {changes.map((change) => (
@@ -84,11 +91,20 @@ export function Written({ changes }: { changes: HistoryRow["written"] }) {
           <td class="cell-main">{fieldName(change.field_name)}</td>
           <Cells
             headings={writtenHeadings}
-            of={[valueText(shownValue(change), change.field_name), sourceText(change)]}
+            of={[newText(change), previousText(change), sourceText(change)]}
           />
         </tr>
       ))}
     </Ledger>
+  );
+}
+function ProcessButton({ id, again }: { id: number; again: boolean }) {
+  return (
+    <form class="actions" method="post" action={`/dokumente/${id}/bearbeiten`}>
+      <button class="btn" type="submit">
+        {again ? "Noch einmal bearbeiten" : "Jetzt bearbeiten"}
+      </button>
+    </form>
   );
 }
 function Row({ row, shell }: { row: HistoryRow; shell: Shell }) {
@@ -112,10 +128,16 @@ function Row({ row, shell }: { row: HistoryRow; shell: Shell }) {
       <span class="run-result">{result(row)}</span>
     </>
   );
+  const idle = doc.standing === "offen" || doc.standing === "fertig";
   if (!written.length)
     return (
       <div class="run">
         <div class="run-grid">{cells}</div>
+        {idle && (
+          <div class="run-body">
+            <ProcessButton id={doc.id} again={doc.standing === "fertig"} />
+          </div>
+        )}
         <Trouble row={row} shell={shell} />
       </div>
     );
@@ -129,16 +151,21 @@ function Row({ row, shell }: { row: HistoryRow; shell: Shell }) {
             <a href={href}>In Paperless öffnen</a>. Dort kannst du jeden Wert ändern, der Dienst
             lässt ihn dann stehen.
           </p>
+          {idle && <ProcessButton id={doc.id} again={doc.standing === "fertig"} />}
         </div>
       </details>
       <Trouble row={row} shell={shell} />
     </>
   );
 }
-const linkHeadings = ["Lauf", "Geprüft", "Verknüpft", "Bei dir", "Stand"];
+const linkHeadings = ["Lauf", "Geprüft", "Verknüpft", "Passt nicht", "Stand"];
 function LinkRuns({ runs }: { runs: LinkRun[] }) {
   return (
-    <Part id="linkruns" title="Verknüpfungen" note="Läuft für sich und ruft kein Modell auf.">
+    <Part
+      id="linkruns"
+      title="Verknüpfungen"
+      note="Verbindet Dokumente, die dieselbe Nummer nennen."
+    >
       <Ledger headings={linkHeadings}>
         {runs.map(({ job, report }) => (
           <tr key={job.id}>
@@ -148,7 +175,7 @@ function LinkRuns({ runs }: { runs: LinkRun[] }) {
               of={[
                 report ? count(report.documents, "Dokument", "Dokumente") : "noch nichts",
                 report?.linked ?? 0,
-                report?.held ?? 0,
+                report?.rejected ?? 0,
                 job.state === "failed" ? (
                   <Mark kind="fail">{technical(job.last_error)}</Mark>
                 ) : (
@@ -171,7 +198,7 @@ export interface HistoryData {
   today: number;
   filter: { standing?: Standing; query: string; limit: number };
 }
-const filters: Standing[] = ["text", "laeuft", "dir", "fehler", "fertig"];
+const filters: Standing[] = ["text", "laeuft", "fehler", "fertig", "offen"];
 export function HistoryPage({ data, notice }: { data: HistoryData; notice?: string }) {
   const { shell, rows, filter } = data;
   const more = new URLSearchParams({

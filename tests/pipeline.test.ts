@@ -1,14 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
-import type { Proposal } from "../src/db/store.js";
 import { type Decisions, decide, NONE, UNCLEAR } from "../src/pipeline/decide.js";
+import { settleSender, settleType, toCandidate } from "../src/pipeline/entities.js";
 import { createdField, extract, type Reading } from "../src/pipeline/extract.js";
 import type { OpenKind } from "../src/pipeline/fields.js";
 import { gate, groundedRange, parseDate, parseMoney, parseUrl } from "../src/pipeline/gate.js";
+import { normalize, searchNames } from "../src/pipeline/names.js";
 import { ocrState } from "../src/pipeline/ocrState.js";
-import { resolve } from "../src/pipeline/resolve.js";
-import { nearest, normalize, options } from "../src/pipeline/shortlist.js";
 import type { DecisionQuestion } from "../src/providers/decisions.js";
-import { document, Fixture, respond } from "./helpers.js";
+import { document, Fixture, respond, type ToolUse } from "./helpers.js";
 
 let fixture: Fixture;
 afterEach(() => fixture?.close());
@@ -21,7 +20,6 @@ const asked = (index = 0) =>
     ).questions,
   );
 const find = (result: Decisions, name: string) => result.fields.find(({ field }) => field === name);
-const isSender = ({ instructions }: DecisionQuestion) => instructions.startsWith("Who issued");
 const isType = ({ instructions }: DecisionQuestion) => instructions.startsWith("What type");
 
 const reading = (
@@ -52,12 +50,10 @@ describe("decisions", () => {
       question.type === "choice" ? [Object.keys(question.criteria)[0] ?? ""] : 0.99;
     const result = await decide(fixture.ctx, document(), fixture.catalog);
     expect(fixture.providerCalls("decision.test")).toHaveLength(1);
-    expect(result).toMatchObject({ readable: true, open: [] });
-    expect(find(result, "document_type")).toMatchObject({ value: 2, passed: true });
-    expect(find(result, "correspondent")).toMatchObject({ value: 1, passed: true });
-    expect(find(result, "storage_path")).toMatchObject({ value: 7, passed: true });
-    expect(find(result, "custom:category")).toMatchObject({ value: "option-a", passed: true });
-    expect(find(result, "custom:paid")).toMatchObject({ value: true, passed: true });
+    expect(result).toMatchObject({ readable: true, type: { guess: 2, sure: true } });
+    expect(find(result, "storage_path")).toMatchObject({ value: 7 });
+    expect(find(result, "custom:category")).toMatchObject({ value: "option-a" });
+    expect(find(result, "custom:paid")).toMatchObject({ value: true });
     expect(find(result, "tag:finance")).toMatchObject({ value: true, checks: { tagId: 20 } });
     const texts = asked().map(({ instructions }) => instructions);
     expect(texts.some((text) => text.includes("Money matters"))).toBe(true);
@@ -65,39 +61,27 @@ describe("decisions", () => {
     // Neither service tags nor tags the document already has.
     expect(texts.filter((text) => text.startsWith("Does the tag"))).toHaveLength(1);
   });
-  it("asks for the sender and never offers the owner of the archive", async () => {
-    fixture = new Fixture((config) => {
-      config.owner.names = ["Erika Muster"];
-    });
-    fixture.catalog.correspondents.push({ id: 9, name: "Erika  MUSTER" });
+  it("never asks the decision model for the sender", async () => {
+    fixture = new Fixture();
     await decide(fixture.ctx, document(), fixture.catalog);
-    const sender = asked().find(isSender);
-    expect(sender?.instructions).toContain("usually Erika Muster");
-    expect(sender?.type === "choice" && Object.keys(sender.criteria)).toEqual(["1", NONE, UNCLEAR]);
+    expect(JSON.stringify(asked())).not.toContain("Acme GmbH");
   });
   it.each([
-    [NONE, 0.99, { kind: "document_type" }],
-    [UNCLEAR, 0.99, { kind: "document_type" }],
-    ["2", 0.6, { kind: "document_type", guess: 2 }],
-  ])("leaves the type open for %s at %s", async (option, confidence, expected) => {
+    [NONE, 0.99, { guess: undefined, sure: false }],
+    [UNCLEAR, 0.99, { guess: undefined, sure: false }],
+    ["2", 0.6, { guess: 2, sure: false }],
+  ])("is not sure about the type for %s at %s", async (option, confidence, expected) => {
     fixture = new Fixture();
     const original = fixture.decide;
     fixture.decide = (question) => (isType(question) ? [option, confidence] : original(question));
     const result = await decide(fixture.ctx, document(), fixture.catalog);
-    expect(result.open).toEqual([expected]);
-    expect(find(result, "document_type")).toBeUndefined();
+    expect(result.type).toMatchObject(expected);
   });
-  it("trusts the type in Paperless and questions a sender only when it is sure", async () => {
+  it("leaves out choices it is not sure about", async () => {
     fixture = new Fixture();
-    const doc = document(1, { document_type: 2, correspondent: 5 });
-    const original = fixture.decide;
-    fixture.decide = (question) => (isSender(question) ? ["1", 0.6] : original(question));
-    const unsure = await decide(fixture.ctx, doc, fixture.catalog);
-    expect(asked().some(isType)).toBe(false);
-    expect(unsure.open).toEqual([]);
-    expect(find(unsure, "correspondent")).toBeUndefined();
-    fixture.decide = original;
-    expect(find(await decide(fixture.ctx, doc, fixture.catalog), "correspondent")?.value).toBe(1);
+    fixture.decide = (question) => (question.type === "choice" ? ["option-a", 0.5] : 0.6);
+    fixture.catalog.document_types = [];
+    expect((await decide(fixture.ctx, document(), fixture.catalog)).fields).toEqual([]);
   });
   it("treats an unanswered question as undecided", async () => {
     fixture = new Fixture();
@@ -106,7 +90,7 @@ describe("decisions", () => {
         ? respond({ model: "m", answers: {}, usage: { input_tokens: 1, output_tokens: 0 } })
         : undefined;
     const result = await decide(fixture.ctx, document(), fixture.catalog);
-    expect(result.open).toEqual([{ kind: "document_type" }, { kind: "correspondent" }]);
+    expect(result.type).toMatchObject({ sure: false });
     expect(result.fields).toEqual([]);
     const amount = { ...reading("monetary", "5,00", "Betrag 5,00 EUR") };
     const [checked] = await gate(fixture.ctx, document(1, { content: "Betrag 5,00 EUR" }), [
@@ -122,75 +106,122 @@ describe("decisions", () => {
     expect((await decide(fixture.ctx, document(), fixture.catalog)).readable).toBe(false);
   });
 });
-describe("catalog check", () => {
-  const open = [{ kind: "correspondent" as const }, { kind: "document_type" as const, guess: 2 }];
-  const run = (answers: Record<string, unknown>) => {
-    fixture.llm.catalog_check = () => answers;
-    return resolve(fixture.ctx, document(), fixture.catalog, open);
+describe("document type", () => {
+  const settle = (decided: Parameters<typeof settleType>[3], current: number | null = null) => {
+    fixture ??= new Fixture();
+    return settleType(
+      fixture.ctx,
+      document(1, { document_type: current }),
+      fixture.catalog,
+      decided,
+    );
   };
-  const quote = "Acme GmbH";
-  it("does not call the language model when everything is settled", async () => {
+  it("takes a sure decision without a second model", async () => {
     fixture = new Fixture();
-    expect(await resolve(fixture.ctx, document(), fixture.catalog, [])).toEqual([]);
+    expect(await settle({ guess: 2, sure: true })).toEqual({ id: 2 });
+    // The current type needs no reason to stay.
+    expect(await settle({ guess: 2, sure: false }, 2)).toBeNull();
     expect(fixture.calls).toHaveLength(0);
   });
-  it("accepts an existing entry only if both models chose it and the quote is real", async () => {
+  it("asks the stronger model when unsure and before it replaces a type", async () => {
     fixture = new Fixture();
-    const existing = (id: number, text = quote) => ({
-      decision: "existing",
-      id,
-      name: null,
-      quote: text,
-    });
-    const both = await run({ correspondent: existing(1), document_type: existing(2) });
-    expect(both.map(({ value, passed }) => [value, passed])).toEqual([
-      [1, false],
-      [2, true],
-    ]);
-    const invented = await run({ document_type: existing(2, "not in the text") });
-    expect(invented[1]).toMatchObject({ value: 2, passed: false });
-    const unknown = await run({ document_type: existing(77) });
-    expect(unknown[1]).toMatchObject({ value: 2, passed: false });
+    fixture.catalog.document_types.push({ id: 3, name: "Mahnung" });
+    fixture.llm.document_type = () => ({ decision: "existing", id: 3, name: null });
+    expect(await settle({ sure: false })).toEqual({ id: 3 });
+    expect(await settle({ guess: 3, sure: true }, 2)).toEqual({ id: 3 });
+    expect(await settle({ guess: 2, sure: true }, 3)).toBeNull();
+    const requests = fixture.asked("document_type");
+    expect(requests.map(({ model }) => model)).toEqual(Array(3).fill("fixture-check"));
+    expect(requests[1]?.messages[1]?.content).toContain('"current_type":"Invoice"');
   });
-  it("proposes a new name with its nearest neighbours but never creates it", async () => {
+  it.each([
+    [{ decision: "new", id: null, name: " Lieferschein " }, { create: "Lieferschein" }],
+    [{ decision: "new", id: null, name: "x".repeat(129) }, null],
+    [{ decision: "existing", id: 77, name: null }, null],
+    [{ decision: "unclear", id: null, name: null }, null],
+  ])("handles the answer %j", async (answer, expected) => {
     fixture = new Fixture();
-    fixture.catalog.document_types.push({ id: 4, name: "Rechnungen" });
-    const added = (name: string) => ({ decision: "new", id: null, name, quote });
-    const result = await run({ document_type: added("Rechnung"), correspondent: added("Acme AG") });
-    expect(result[1]).toMatchObject({
-      value: "Rechnung",
-      passed: false,
-      newEntity: { kind: "document_type", name: "Rechnung" },
-      checks: { nearest: [{ id: 4, name: "Rechnungen" }] },
-    });
-    // Same name apart from the legal form: shown as the existing entry, for a person to confirm.
-    expect(result[0]).toMatchObject({ value: 1, passed: false });
-    expect(result[0]?.newEntity).toBeUndefined();
-    expect(fixture.calls.some(({ url }) => url.host === "paperless.test")).toBe(false);
+    fixture.llm.document_type = () => answer;
+    expect(await settle({ sure: false })).toEqual(expected);
   });
-  it("remembers what a person decided for a name", async () => {
+});
+describe("sender", () => {
+  const settle = (values = {}) => settleSender(fixture.ctx, document(1, values), fixture.catalog);
+  const found = (id: number, quote: string | null = "Acme GmbH"): ToolUse[] => [
+    ["search_senders", { query: "Acme" }],
+    ["answer", { decision: "existing", id, name: null, quote }],
+  ];
+  const unknown = (name: string): ToolUse[] => [
+    ["search_senders", { query: name }],
+    ["answer", { decision: "new", id: null, name, quote: "Acme GmbH" }],
+  ];
+  const models = () => fixture.asked("sender").map(({ model }) => model);
+  it("lets the normal model search, and that is enough for a known sender", async () => {
     fixture = new Fixture((config) => {
       config.owner.names = ["Erika Muster"];
     });
-    const insert = fixture.db.prepare(
-      "INSERT INTO proposals(id,entity_kind,dedup_key,payload_json,status,created_at) VALUES(?,'correspondent',?,?,?,'t')",
-    );
-    insert.run(
-      "a",
-      "new:correspondent:acme shop gmbh",
-      JSON.stringify({ createdId: 1 }),
-      "approved",
-    );
-    insert.run("b", "new:correspondent:werbung", "{}", "rejected" satisfies Proposal["status"]);
-    const added = (name: string) => ({
-      correspondent: { decision: "new", id: null, name, quote },
+    fixture.catalog.correspondents.push({ id: 9, name: "Erika  MUSTER" });
+    fixture.sender = () => [["search_senders", { query: "Muster Acme" }], ...found(1).slice(1)];
+    expect(await settle()).toEqual({ id: 1, quote: "Acme GmbH" });
+    expect(new Set(models())).toEqual(new Set(["fixture"]));
+    // The owner of the archive is the recipient and never offered.
+    const reply = fixture.asked("sender")[1]?.messages.at(-1)?.content;
+    expect(JSON.parse(reply ?? "")).toEqual([{ id: 1, name: "Acme GmbH" }]);
+  });
+  it("only accepts an id the model has found", async () => {
+    fixture = new Fixture();
+    fixture.sender = () => [
+      ["answer", { decision: "existing", id: 1, name: null, quote: "Acme GmbH" }],
+      ...found(1),
+    ];
+    expect(await settle()).toMatchObject({ id: 1 });
+    expect(fixture.asked("sender")[1]?.messages.at(-1)?.content).toContain("from your searches");
+  });
+  it("creates a sender only after the stronger model has searched as well", async () => {
+    fixture = new Fixture();
+    fixture.sender = (role) => (role === "check" ? found(1) : unknown("Acme Versand"));
+    expect(await settle()).toMatchObject({ id: 1 });
+    fixture.sender = () => unknown("Acme Versand");
+    expect(await settle()).toEqual({ create: "Acme Versand", quote: "Acme GmbH" });
+    expect(models()).toContain("fixture-check");
+  });
+  it("asks the stronger model before it replaces a sender or trusts an invented passage", async () => {
+    fixture = new Fixture();
+    fixture.catalog.correspondents.push({ id: 5, name: "Acme Alt" });
+    expect(await settle({ correspondent: 1 })).toBeNull();
+    expect(models()).not.toContain("fixture-check");
+    expect(await settle({ correspondent: 5 })).toMatchObject({ id: 1 });
+    expect(models()).toContain("fixture-check");
+    fixture.calls.length = 0;
+    fixture.sender = () => found(1, "not in the text");
+    await settle();
+    expect(models()).toContain("fixture-check");
+  });
+  it("neither creates the owner nor a name the document does not show", async () => {
+    fixture = new Fixture((config) => {
+      config.owner.names = ["Erika Muster"];
     });
-    expect((await run(added("ACME Shop GmbH")))[0]).toMatchObject({ value: 1, passed: true });
+    fixture.sender = () => unknown("Erika Muster");
+    expect(await settle()).toBeNull();
+    fixture.sender = () => [
+      ["search_senders", { query: "x" }],
+      ["answer", { decision: "new", id: null, name: "Erfunden", quote: "steht nicht da" }],
+    ];
+    expect(await settle()).toBeNull();
+  });
+});
+describe("new entries", () => {
+  const create = (kind: "document_type" | "correspondent", name: string) =>
+    toCandidate(fixture.ctx, document(), fixture.catalog, kind, { create: name });
+  it("creates an entry once and reuses the same name", async () => {
+    fixture = new Fixture();
+    const [first] = await create("correspondent", "Neue Firma");
+    expect(first).toMatchObject({ field: "correspondent", checks: { created: true } });
+    const [again] = await create("correspondent", "NEUE  Firma");
+    expect(again).toMatchObject({ value: first?.value, checks: { created: false } });
     // Another legal form is another company.
-    const other = (await run(added("ACME Shop AG")))[0];
-    expect(other).toMatchObject({ value: "ACME Shop AG", passed: false });
-    expect((await run(added("Werbung")))[0]).toMatchObject({ value: null, passed: false });
-    expect((await run(added("Erika Muster")))[0]).toMatchObject({ value: null, passed: false });
+    expect((await create("correspondent", "Acme AG"))[0]?.checks).toMatchObject({ created: true });
+    expect((await create("correspondent", "acme gmbh"))[0]?.value).toBe(1);
   });
 });
 describe("extraction request", () => {
@@ -262,7 +293,7 @@ describe("value checks", () => {
   it("holds a value whose quote is not in the document and drops absent values", async () => {
     fixture = new Fixture();
     const invented = await run(reading("string", "RE-1", "Nummer RE-1"), "Nummer RE-2");
-    expect(invented[0]).toMatchObject({ passed: false, checks: { grounded: false } });
+    expect(invented[0]).toMatchObject({ passed: false });
     expect(await run(reading("string", null, null), "Text")).toEqual([]);
     expect(await run(reading("string", "", ""), "Text")).toEqual([]);
   });
@@ -310,10 +341,7 @@ describe("value checks", () => {
   it("rejects an issue date after the import", async () => {
     fixture = new Fixture();
     const item = { field: createdField, value: "2026-12-01", quote: "Zahlbar bis 01.12.2026" };
-    expect((await run(item))[0]).toMatchObject({
-      passed: false,
-      checks: { typeValid: false, reason: "Date is later than the import" },
-    });
+    expect((await run(item))[0]?.passed).toBe(false);
   });
   it("finds quotes across markup and line breaks", () => {
     const source = "A\n| **Gesamt** |  5 |\nB";
@@ -347,20 +375,32 @@ describe("value checks", () => {
   });
 });
 describe("names", () => {
-  const entities = Array.from({ length: 300 }, (_, index) => ({
-    id: index,
-    name: `Firma ${index}`,
-  }));
-  it("offers the whole list while it fits and otherwise what the text mentions", () => {
-    expect(options("", entities.slice(0, 253))).toHaveLength(253);
-    const offered = options("Rechnung von Firma 299", entities);
-    expect(offered).toHaveLength(253);
-    expect(offered[0]?.id).toBe(299);
+  const entities = [
+    "Deutsche Telekom AG",
+    "Telefónica Germany GmbH & Co. OHG",
+    "Stadtwerke München GmbH",
+    "Stadtwerke Leipzig GmbH",
+    "HUK-COBURG",
+    "Finanzamt Leipzig II",
+  ].map((name, id) => ({ id, name }));
+  it.each([
+    ["Telekom", "Deutsche Telekom AG"],
+    ["telefonica", "Telefónica Germany GmbH & Co. OHG"],
+    ["Stadtwerke Muenchen", "Stadtwerke München GmbH"],
+    ["Stadwerke Leipzg", "Stadtwerke Leipzig GmbH"],
+    ["HUK Coburg Versicherung", "HUK-COBURG"],
+    ["Finanzamt Leipzig", "Finanzamt Leipzig II"],
+  ])("finds %s", (query, name) => expect(searchNames(query, entities)[0]?.name).toBe(name));
+  it("finds nothing for something else and limits long lists", () => {
+    expect(searchNames("Zahnarzt Dr. Weber", entities)).toEqual([]);
+    expect(searchNames("  ", entities)).toEqual([]);
+    const many = Array.from({ length: 1000 }, (_, id) => ({ id, name: `Firma ${id}` }));
+    const result = searchNames("Firma 999", many);
+    expect(result).toHaveLength(15);
+    expect(result[0]?.id).toBe(999);
   });
-  it("finds similar names", () => {
+  it("ignores spelling, and legal forms only on request", () => {
     expect(normalize("Müller GmbH")).toBe(normalize("Mueller AG"));
-    const types = ["Rechnungen", "Vertrag", "Berechnung"].map((name, id) => ({ id, name }));
-    expect(nearest("Rechnung", types)[0]?.name).toBe("Rechnungen");
-    expect(nearest("Rechnung", types).some(({ name }) => name === "Vertrag")).toBe(false);
+    expect(normalize("Müller GmbH", true)).not.toBe(normalize("Mueller AG", true));
   });
 });

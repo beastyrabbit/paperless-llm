@@ -179,25 +179,24 @@ function valueInQuote(value: unknown, kind: OpenField["kind"], quote: string): b
       return numberInQuote(Number(value), kind === "monetary", quote);
   }
 }
-function check(doc: PaperlessDocument, { field, value, quote }: Reading): Candidate {
+/** A reading with the verdict whether it is safe to write. */
+export interface Checked extends Candidate {
+  passed: boolean;
+}
+/** Checks a reading against the text alone: type, passage, and value within the passage. */
+export function check(doc: PaperlessDocument, { field, value, quote }: Reading): Checked {
   const parsed = parsers[field.kind](value);
-  const checks: Record<string, unknown> = {
-    customFieldId: field.customFieldId,
-    typeValid: parsed !== null,
-    grounded: Boolean(quote && groundedRange(doc.content, quote)),
-    valueInQuote: Boolean(quote && parsed !== null && valueInQuote(parsed, field.kind, quote)),
-  };
+  const grounded = Boolean(quote && groundedRange(doc.content, quote));
   // A document cannot be issued after it was filed.
-  if (field.field === "created" && typeof parsed === "string" && parsed > doc.added.slice(0, 10)) {
-    checks.typeValid = false;
-    checks.reason = "Date is later than the import";
-  }
+  const future =
+    field.field === "created" && typeof parsed === "string" && parsed > doc.added.slice(0, 10);
+  const inQuote = Boolean(quote && parsed !== null && valueInQuote(parsed, field.kind, quote));
   return {
     field: field.field,
     value: parsed ?? value,
-    passed: checks.typeValid === true && checks.grounded === true && checks.valueInQuote === true,
+    passed: parsed !== null && grounded && inQuote && !future,
     evidenceQuote: quote,
-    checks,
+    checks: { customFieldId: field.customFieldId, kind: field.kind },
   };
 }
 /** Fields for which a document often contains several values that look right. */
@@ -213,7 +212,7 @@ export async function gate(
   ctx: Context,
   doc: PaperlessDocument,
   readings: Reading[],
-): Promise<Candidate[]> {
+): Promise<Checked[]> {
   const present = readings.filter(({ value }) => value !== null && value !== "");
   const candidates = present.map((reading) => check(doc, reading));
   const questions = Object.fromEntries(
@@ -230,11 +229,6 @@ export async function gate(
     if (!(`q${index}` in questions)) return candidate;
     // No answer is no confirmation.
     const answer = answers[`q${index}`] ?? { value: "no", confidence: 0 };
-    const value = answer.value === "yes";
-    return {
-      ...candidate,
-      passed: value && answer.confidence >= threshold,
-      checks: { ...candidate.checks, semantic: { value, confidence: answer.confidence } },
-    };
+    return { ...candidate, passed: answer.value === "yes" && answer.confidence >= threshold };
   });
 }

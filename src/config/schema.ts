@@ -14,7 +14,6 @@ const probability = z.number().min(0).max(1);
 const thresholds = z
   .object({
     documentType: probability.default(0.9),
-    correspondent: probability.default(0.9),
     storagePath: probability.default(0.9),
     tag: probability.default(0.9),
     customField: probability.default(0.9),
@@ -22,7 +21,15 @@ const thresholds = z
   })
   .strict();
 const route = z.enum(["cloud", "local"]);
-const model = z.object({ baseUrl: url, model: z.string().min(1) }).strict();
+const model = z
+  .object({
+    baseUrl: url,
+    /** Reads the documents and searches the sender. A small model is enough. */
+    model: z.string().min(1),
+    /** Decides about new types and senders, corrections and doubtful values. */
+    checkModel: z.string().min(1).optional(),
+  })
+  .strict();
 const fieldRule = z
   .object({
     /** Tells the model what belongs in the field. The field name is used without it. */
@@ -62,6 +69,7 @@ export const configSchema = z
     tags: z
       .object({
         requested: z.string().default("ai:requested"),
+        /** Set by version 1.0.0. It is only removed. */
         review: z.string().default("ai:review"),
         failed: z.string().default("ai:failed"),
         curated: z.record(z.string(), z.string()).default({}),

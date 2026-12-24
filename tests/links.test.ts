@@ -3,7 +3,7 @@ import { runCommand } from "../src/cli.js";
 import { type Change, enqueue, getJob, type Job, updateJob } from "../src/db/store.js";
 import { LinkJob, linkDocuments } from "../src/links/job.js";
 import { matchLinks } from "../src/links/match.js";
-import { applyCandidates, approveReview, rejectReview } from "../src/pipeline/apply.js";
+import { applyCandidates } from "../src/pipeline/apply.js";
 import { recoverLeases, Worker } from "../src/pipeline/worker.js";
 import { createApp } from "../src/web/server.js";
 import { document, Fixture, respond } from "./helpers.js";
@@ -95,7 +95,7 @@ describe("link matching", () => {
   });
 });
 describe("link run", () => {
-  it("writes certain links, holds uncertain ones and keeps existing values", async () => {
+  it("links the same sender without asking and lets the stronger model decide otherwise", async () => {
     setup();
     const doc = fixture.docs.get(2);
     if (doc)
@@ -105,33 +105,28 @@ describe("link run", () => {
       ];
     expect(await linkDocuments(fixture.ctx)).toEqual({
       documents: 4,
-      linked: 1,
-      held: 1,
+      linked: 2,
+      rejected: 0,
       tooCommon: 0,
     });
     expect(fixture.docs.get(2)?.custom_fields).toEqual([
       { field: 101, value: "5.00" },
       { field: 200, value: [4, 1] },
     ]);
-    expect(links(3)).toBeUndefined();
-    expect(fixture.docs.get(3)?.tags).toEqual([99, 11]);
-    expect(fixture.docs.get(2)?.tags).toEqual([99]);
-    expect(fixture.providerCalls("decision.test")).toHaveLength(0);
-    expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
-    const html = await (await createApp(fixture.ctx).request("/pruefen")).text();
-    expect(html).toContain("Gehören diese beiden Dokumente zusammen?");
-    await approveReview(fixture.ctx, 3);
     expect(links(3)).toEqual([1]);
-    expect(fixture.docs.get(3)?.tags).toEqual([99]);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(0);
+    expect(fixture.asked("document_link")).toMatchObject([{ model: "fixture-check" }]);
   });
-  it("never repeats a rejected link or one that a person removed again", async () => {
+  it("never repeats a rejected pair or a link that a person removed again", async () => {
     setup();
-    await linkDocuments(fixture.ctx);
-    await rejectReview(fixture.ctx, 3);
+    fixture.llm.document_link = () => ({ belong_together: false });
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 1, rejected: 1 });
+    expect(links(3)).toBeUndefined();
     const doc = fixture.docs.get(2);
     if (doc) doc.custom_fields = [];
-    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0, held: 0 });
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0, rejected: 0 });
     expect(links(2)).toBeUndefined();
+    expect(fixture.asked("document_link")).toHaveLength(1);
   });
   it("finishes a link whose write failed in the previous run", async () => {
     setup();
@@ -139,7 +134,7 @@ describe("link run", () => {
     fixture.fail = (_url, init) => (init.method === "PATCH" && lost ? respond({}, 503) : undefined);
     await expect(linkDocuments(fixture.ctx)).rejects.toThrow("503");
     lost = false;
-    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 1 });
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 2 });
     expect(links(2)).toEqual([1]);
     expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0 });
     expect(
@@ -150,12 +145,10 @@ describe("link run", () => {
   });
   it("does not lose a field when metadata and links are written at the same time", async () => {
     setup();
-    const type = { field: "document_type", value: 2, passed: true };
+    const type = { field: "document_type", value: 2 };
     const total = {
       field: "custom:total",
       value: "5.00",
-      passed: true,
-      confidence: 1,
       checks: { customFieldId: 101 },
     };
     await Promise.all([linkDocuments(fixture.ctx), applyCandidates(fixture.ctx, 2, [type, total])]);
@@ -165,23 +158,13 @@ describe("link run", () => {
     setup();
     expect(await runCommand(["links", "--dry-run"], fixture.ctx)).toMatchObject({
       linked: 1,
-      held: 1,
+      rejected: 1,
     });
     fixture.docs.get(2)?.tags.push(10);
     enqueue(fixture.db, 3, "metadata", "busy", fixture.ctx.configHash);
-    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0, held: 0 });
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0, rejected: 0 });
     expect(fixture.calls.every((call) => call.method === "GET")).toBe(true);
     expect(fixture.db.prepare("SELECT * FROM changes").all() as Change[]).toHaveLength(0);
-  });
-  it("keeps held links when a metadata run replaces its own held values", async () => {
-    setup();
-    await linkDocuments(fixture.ctx);
-    fixture.docs.get(3)?.tags.push(10);
-    await new Worker(fixture.ctx).tick();
-    expect(
-      fixture.db.prepare("SELECT status FROM changes WHERE field_name='link:related:1'").all(),
-    ).toContainEqual({ status: "staged" });
-    expect(fixture.docs.get(3)?.tags).toContain(11);
   });
 });
 describe("link schedule", () => {
@@ -238,6 +221,6 @@ describe("link schedule", () => {
     expect(getJob(fixture.db, row.id)?.state).toBe("running");
     await new LinkJob(fixture.ctx).tick();
     expect(getJob(fixture.db, row.id)?.state).toBe("failed");
-    expect(await runCommand(["links"], fixture.ctx)).toMatchObject({ linked: 1 });
+    expect(await runCommand(["links"], fixture.ctx)).toMatchObject({ linked: 2 });
   });
 });

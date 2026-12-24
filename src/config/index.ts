@@ -33,7 +33,7 @@ function dropRetiredKeys(value: unknown) {
     delete (parent as Record<string, unknown>)[key];
     retired.push(path);
   };
-  // Dropping "document" silently would start writing fields that used to wait for review.
+  // Dropping "document" silently would start writing fields that used to wait for a person.
   if (raw?.stagingMode === "document")
     throw new Error("stagingMode: document is no longer supported; remove the key to continue");
   if (raw?.documentTypes && Object.keys(raw.documentTypes).length)

@@ -1,27 +1,28 @@
 # Development
 
 `src/config` validates strict YAML and computes a canonical SHA-256 config hash.
-`src/db` owns the journal tables (jobs, proposals, changes), a local list of all
+`src/db` owns the journal tables (jobs, changes), a local list of all
 documents for the pages, and numbered transactional SQL migrations.
 SQLite uses WAL, FULL synchronous writes, and foreign-key enforcement.
 
 `src/paperless` implements the 3.5.1 document API, delta tag mutations, catalogs,
 reprocessing and task polling. `src/providers` has isolated decision and OpenAI-compatible
 clients. The language model answers through `response_format: json_schema` with
-`strict: true`; it gets no tools. Provider errors never include response bodies,
+`strict: true`. Only the search for the sender uses tools, in a small loop in `llm.ts`.
+There is no agent framework. Provider errors never include response bodies,
 which can contain document text.
 
 `src/pipeline` holds the metadata steps, driven by `metadata.ts`:
 
 | File | Step |
 | --- | --- |
-| `decide.ts` | The decision model chooses among everything that exists in Paperless |
-| `resolve.ts` | The language model checks types and senders again where nothing fits |
+| `decide.ts` | The decision model chooses among what exists in Paperless |
+| `entities.ts`, `names.ts` | Type and sender: fuzzy search, second opinion, creation |
 | `extract.ts`, `fields.ts` | The language model reads the remaining fields |
-| `gate.ts` | Quote, value type and a cross-check by the decision model decide between writing and asking |
-| `apply.ts` | Writes with read-back, and all review decisions |
-| `ocrQueue.ts`, `ocrState.ts` | Documents the plugin has marked as unread |
-| `archive.ts` | Where each document stands, and batches of old documents |
+| `gate.ts` | Quote, value type and a cross-check decide whether a value is safe |
+| `apply.ts` | Writes with read-back and protects what a person has changed |
+| `ocrQueue.ts`, `ocrState.ts` | Documents Mistral still has to read |
+| `archive.ts` | Where each document stands, new and old documents |
 | `worker.ts` | Transactional claims, lease heartbeats and backoff |
 
 The markers in `ocrState.ts` are a contract with `ocr-plugin/src/paperless_ocr_mistral/state.py`.

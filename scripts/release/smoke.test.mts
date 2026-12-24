@@ -28,8 +28,8 @@ function smoke(snapshots: [Version | number, Version | number][], pageStatus = 2
       assert.equal(init.redirect, "error");
       assert.ok(init.signal);
       assert.deepEqual(init.headers, { "Cache-Control": "no-cache, no-store" });
-      if (path === "/" || path === "/privacy") {
-        return new Response("<!doctype html><html><body>Privacy</body></html>", {
+      if (path === "/" || path === "/verlauf") {
+        return new Response("<!doctype html><html><body>Verlauf</body></html>", {
           status: path === "/" ? 200 : pageStatus,
           headers: { "Content-Type": "text/html; charset=utf-8" },
         });
@@ -54,8 +54,8 @@ test("checks reachability, waits through stale and mixed images, then checks one
   assert.equal(await check.result, "deployed");
   assert.equal(check.paths[0], "/");
   assert.equal(check.paths.filter((path) => path === "/version").length, 3);
-  assert.equal(check.paths.at(-1), "/privacy");
-  assert.equal(check.paths.filter((path) => path === "/privacy").length, 1);
+  assert.equal(check.paths.at(-1), "/verlauf");
+  assert.equal(check.paths.filter((path) => path === "/verlauf").length, 1);
 });
 
 test("does not accept matching versions from the wrong commit", async () => {
@@ -68,7 +68,7 @@ test("does not accept matching versions from the wrong commit", async () => {
 test("stale images time out without checking the page", async () => {
   const check = smoke([[stale, stale]]);
   await assert.rejects(check.result, /Timed out/);
-  assert.equal(check.paths.includes("/privacy"), false);
+  assert.equal(check.paths.includes("/verlauf"), false);
 });
 
 test("mixed images time out", async () => {
@@ -82,7 +82,7 @@ for (const snapshot of [
   test(`a newer ${snapshot[0] === newer ? "frontend" : "backend"} means superseded`, async () => {
     const check = smoke([snapshot]);
     assert.equal(await check.result, "superseded");
-    assert.equal(check.paths.includes("/privacy"), false);
+    assert.equal(check.paths.includes("/verlauf"), false);
   });
 }
 
@@ -123,7 +123,7 @@ test("invalid version JSON times out", async () => {
 });
 
 test("page failure fails the smoke check", async () => {
-  await assert.rejects(smoke([[expected, expected]], 500).result, /privacy: HTTP 500/);
+  await assert.rejects(smoke([[expected, expected]], 500).result, /verlauf: HTTP 500/);
 });
 
 test("retries temporary Service outages during a Recreate rollout", async () => {
@@ -146,14 +146,14 @@ test("retries temporary Service outages during a Recreate rollout", async () => 
       if (path === "/" && ++attempts === 1) throw new Error("connection refused");
       if (path === "/" && attempts === 2) return new Response(null, { status: 503 });
       if (path === "/version" || path === "/api/version") return Response.json(expected);
-      return new Response("<html><body>Privacy</body></html>", {
+      return new Response("<html><body>Verlauf</body></html>", {
         headers: { "Content-Type": "text/html" },
       });
     },
   });
   assert.equal(result, "deployed");
   assert.deepEqual(paths.slice(0, 3), ["/", "/", "/"]);
-  assert.equal(paths.at(-1), "/privacy");
+  assert.equal(paths.at(-1), "/verlauf");
 });
 
 test("permanently unreachable Service fails within the overall deadline before polling", async () => {

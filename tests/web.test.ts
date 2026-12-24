@@ -1,24 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCommand } from "../src/cli.js";
-import {
-  type Change,
-  enqueue,
-  getJob,
-  type Job,
-  type Proposal,
-  updateJob,
-} from "../src/db/store.js";
-import { applyCandidates, heldChanges } from "../src/pipeline/apply.js";
+import { type Change, enqueue, getJob, type Job, updateJob } from "../src/db/store.js";
+import { applyCandidates } from "../src/pipeline/apply.js";
 import {
   countStandings,
   currentBatch,
-  PAUSE_AT,
   startBackfill,
   syncArchive,
 } from "../src/pipeline/archive.js";
-import { claim, Worker } from "../src/pipeline/worker.js";
+import { Worker } from "../src/pipeline/worker.js";
 import { createApp } from "../src/web/server.js";
-import { valueText, whyHeld } from "../src/web/text.js";
+import { explain, newText, previousText, valueText } from "../src/web/text.js";
 import { document, Fixture, respond } from "./helpers.js";
 
 let fixture: Fixture;
@@ -43,14 +35,18 @@ const post = (path: string, body: Record<string, string> = {}, headers = {}) =>
     body: new URLSearchParams(body),
   });
 const doc = (id = 1) => fixture.docs.get(id) as ReturnType<typeof document>;
-const total = (passed = false) => ({
-  field: "custom:total",
-  value: "1234.56",
-  passed,
-  evidenceQuote: "Total 1.234,56 EUR",
-  checks: { customFieldId: 101, grounded: true, typeValid: true, valueInQuote: true },
-});
-const sender = (value: number | null = 1) => ({ field: "correspondent", value, passed: false });
+const jobs = (stage = "metadata") =>
+  fixture.db.prepare("SELECT * FROM jobs WHERE stage=? ORDER BY rowid").all(stage) as Job[];
+/** An archive of old documents that Mistral has not read yet. */
+function oldArchive(size: number) {
+  start((config) => {
+    config.polling.enabled = true;
+  });
+  fixture.newSince("2027-01-01T00:00:00Z");
+  fixture.docs.clear();
+  for (let id = 1; id <= size; id++)
+    fixture.docs.set(id, document(id, { title: `Dokument ${id}`, tags: [99] }));
+}
 
 describe("access", () => {
   it.each([
@@ -58,7 +54,7 @@ describe("access", () => {
     "POST",
   ])("refuses unknown hosts on %s without showing anything", async (method) => {
     start();
-    const url = "http://evil.test/pruefen/dokumente/1";
+    const url = "http://evil.test/dokumente/1/bearbeiten";
     const response = await app.request(url, { method, headers: { Origin: "http://evil.test" } });
     expect(response.status).toBe(403);
     expect(await response.text()).toBe("Host is not allowed.");
@@ -86,19 +82,12 @@ describe("access", () => {
     const referer = { Origin: "", Referer: "http://localhost/" };
     expect((await post("/altbestand/anhalten", {}, referer)).status).toBe(303);
   });
-  it("serves version, legal pages and assets", async () => {
+  it("serves version and assets, and nothing that was removed", async () => {
     vi.stubEnv("APP_VERSION", "1.2.3");
     vi.stubEnv("APP_REVISION", "abc");
     start();
     for (const path of ["/version", "/api/version"])
       expect(JSON.parse((await page(path)).html)).toEqual({ version: "1.2.3", revision: "abc" });
-    for (const [path, lang] of [
-      ["/privacy", "en"],
-      ["/datenschutz", "de"],
-      ["/impressum", "de"],
-      ["/legal-notice", "en"],
-    ])
-      expect((await page(path ?? "")).html).toContain(`lang="${lang}"`);
     for (const [path, type] of [
       ["/assets/styles.css", "text/css"],
       ["/assets/htmx.min.js", "text/javascript"],
@@ -108,7 +97,8 @@ describe("access", () => {
       expect(response.headers.get("content-type")).toContain(type);
       expect(response.headers.get("cache-control")).toContain("public");
     }
-    expect((await page("/activity")).status).toBe(404);
+    for (const path of ["/pruefen", "/datenschutz", "/impressum"])
+      expect((await page(path)).status).toBe(404);
   });
 });
 describe("overview", () => {
@@ -116,320 +106,236 @@ describe("overview", () => {
     start((config) => {
       config.polling.enabled = false;
     });
-    doc().title = "Alter Brief";
+    fixture.docs.clear();
     const { html } = await page("/");
-    expect(html).toContain('lang="de"');
-    expect(html).toContain("Nichts zu tun");
+    expect(html).toContain("Willkommen");
     expect(html).toContain("Der Dienst ist ausgeschaltet");
-    expect(html).toContain("1 Dokument ist noch nicht bearbeitet");
-    expect(html).toContain("Alle 1 bearbeiten");
+    expect(html).toContain('hx-trigger="every 30s"');
   });
   it("counts every document once, by where it stands", async () => {
     start();
-    for (let id = 2; id <= 7; id++) fixture.docs.set(id, document(id));
-    await syncArchive(fixture.ctx);
-    const job = (id: number, stage: Job["stage"], state: Job["state"]) =>
-      updateJob(fixture.db, enqueue(fixture.db, id, stage, `${stage}:${id}`, "h").id, { state });
-    job(2, "metadata", "done");
-    job(3, "metadata", "running");
-    job(4, "metadata", "failed");
-    job(5, "metadata", "retry_wait");
-    job(5, "ocr", "retry_wait");
-    job(6, "metadata", "done");
-    job(6, "ocr", "failed");
-    job(7, "metadata", "done");
-    await applyCandidates(fixture.ctx, 7, [total()]);
+    fixture.newSince("2027-01-01T00:00:00Z");
+    for (const id of [2, 3, 4, 5]) fixture.docs.set(id, document(id, { title: `Dokument ${id}` }));
+    const add = (id: number, stage: Job["stage"], state: Job["state"]) =>
+      updateJob(fixture.db, enqueue(fixture.db, id, stage, `${stage}:${id}`, "h").id, {
+        state,
+        last_error: state === "retry_wait" ? "Mistral could not be reached" : null,
+      });
+    add(1, "metadata", "done");
+    add(2, "metadata", "queued");
+    add(3, "metadata", "queued");
+    add(3, "ocr", "retry_wait");
+    add(4, "metadata", "failed");
+    await syncArchive(fixture.ctx, 0);
     expect(countStandings(fixture.ctx)).toEqual({
       fertig: 1,
-      dir: 1,
       laeuft: 1,
       text: 1,
-      fehler: 2,
+      fehler: 1,
       offen: 1,
     });
     const { html } = await page("/");
-    expect(html).toContain("1 Entscheidung wartet auf dich");
-    expect(html).toContain("Fertig 1, Bei dir 1, In Arbeit 1");
+    expect(html).toContain("Einige Dokumente hängen");
+    expect(html).toContain("Mistral OCR antwortet nicht");
+    expect(html).toContain("1 Dokument ist noch nicht bearbeitet");
   });
-  it("works through old documents after new ones and pauses while many wait", async () => {
+  it("shows the document that is running, not one with its number in the title", async () => {
     start();
-    for (let id = 2; id <= PAUSE_AT + 5; id++) fixture.docs.set(id, document(id, { tags: [] }));
-    await page("/");
-    expect((await post("/altbestand/starten", { anzahl: "3" })).status).toBe(303);
-    expect(currentBatch(fixture.ctx)).toMatchObject({ size: 3, open: 3, paused: false });
-    expect((await post("/altbestand/starten", { anzahl: "3" })).status).toBe(409);
-    enqueue(fixture.db, 1, "metadata", "new", fixture.ctx.configHash);
-    expect(claim(fixture.ctx, "w")?.idempotency_key).toBe("new");
-    for (let id = 1; id <= PAUSE_AT; id++) await applyCandidates(fixture.ctx, id, [total()]);
-    expect(claim(fixture.ctx, "w")).toBeUndefined();
-    expect((await page("/")).html).toContain("Der Stapel pausiert");
-    fixture.db.prepare("UPDATE changes SET status='rejected' WHERE doc_id=1").run();
-    expect(claim(fixture.ctx, "w")?.idempotency_key).toMatch(/^backfill:/);
-    await post("/altbestand/anhalten");
-    expect(currentBatch(fixture.ctx)).toMatchObject({ size: 1, open: 1 });
-  });
-  it("processes an old document that has no request tag", async () => {
-    start();
-    doc().tags = [];
+    fixture.docs.set(7, document(7, { title: "Rechnung 1" }));
+    doc().title = "Läuft gerade";
     await syncArchive(fixture.ctx);
-    expect(startBackfill(fixture.ctx, 5)).toBe(1);
-    await new Worker(fixture.ctx).tick();
-    expect(doc()).toMatchObject({ document_type: 2, correspondent: 1 });
-    await syncArchive(fixture.ctx, 0);
-    expect((await page("/")).html).toContain("Der Dienst hat jedes Dokument schon einmal");
+    updateJob(fixture.db, jobs().find(({ doc_id }) => doc_id === 1)?.id ?? "", {
+      state: "running",
+    });
+    const { html } = await page("/");
+    expect(html.split('id="h-now"')[1]?.split("</section>")[0]).toContain("Läuft gerade");
   });
   it("starts the link run on request, and only if it is enabled", async () => {
     start();
     expect((await post("/verknuepfung/lauf")).status).toBe(409);
     fixture.ctx.config.documentLinks.enabled = true;
     for (let click = 0; click < 2; click++)
-      expect((await post("/verknuepfung/lauf")).headers.get("location")).toBe("/?meldung=lauf");
-    expect(fixture.db.prepare("SELECT * FROM jobs WHERE stage='links'").all()).toHaveLength(1);
+      expect((await post("/verknuepfung/lauf")).status).toBe(303);
+    expect(jobs("links")).toHaveLength(1);
   });
   it("keeps the last known state while Paperless is unreachable", async () => {
     start();
-    doc().title = "Stromrechnung";
-    await syncArchive(fixture.ctx);
-    fixture.db.prepare("UPDATE service_state SET value='2020-01-01T00:00:00Z'").run();
+    await page("/");
+    fixture.db
+      .prepare("UPDATE service_state SET value='2026-01-01T00:00:00Z' WHERE key='archive_synced'")
+      .run();
     fixture.fail = () => respond({}, 502);
-    const { status, html } = await page("/");
-    expect(status).toBe(200);
+    const { html } = await page("/");
     expect(html).toContain("Paperless antwortet nicht");
-    expect(html).toContain("1 Dokumente im Archiv");
+    expect(html).toContain("01.01.2026");
+    expect(html).toContain("1 Dokument in Paperless");
   });
 });
-describe("texts", () => {
-  it("explains every reason in German", () => {
-    const held = (reason: string) =>
-      whyHeld({ check_results_json: JSON.stringify({ reason }) } as Change);
-    expect(held("You decided this for Muster AG")).toContain("„Muster AG“");
-    expect(held("The document says Muster")).toContain("Im Dokument steht „Muster“");
-    expect(held("You rejected the name Muster before")).toContain("abgelehnt");
-    expect(held("Something else")).toBe("Technische Meldung: Something else");
-    expect(valueText("EUR1234.56", "custom:total", "monetary")).toBe("1.234,56\u00a0€");
+describe("old documents", () => {
+  it("can be tried one by one before all are released", async () => {
+    oldArchive(12);
+    const worker = new Worker(fixture.ctx);
+    await worker.tick();
+    expect(jobs()).toEqual([]);
+    const settings = (await page("/einstellungen")).html;
+    expect(settings).toContain("Nächstes Dokument");
+    expect(settings).toContain("Alle 12 bearbeiten");
+    const response = await post("/altbestand/starten", { anzahl: "1" });
+    expect(response.headers.get("location")).toBe("/verlauf?meldung=stapel");
+    expect(currentBatch(fixture.ctx)).toMatchObject({ size: 1, open: 1 });
+    expect((await page("/einstellungen")).html).toContain("0 von 1 fertig");
+    expect((await post("/altbestand/starten", { anzahl: "1" })).status).toBe(409);
+    await worker.tick();
+    await worker.tick();
+    const [job] = jobs();
+    doc(job?.doc_id).content = document().content;
+    await worker.tick();
+    expect(currentBatch(fixture.ctx)).toMatchObject({ finished: 1, open: 0 });
+    expect((await post("/altbestand/starten", { anzahl: "11" })).status).toBe(303);
+    expect(jobs()).toHaveLength(12);
   });
-});
-describe("review", () => {
-  it("shows value, reason and passage, and preselects nothing", async () => {
-    start();
-    doc().content = 'Kopf\n<img src=x onerror="alert(1)">\nTotal   1.234,56 EUR\nFuß';
-    await applyCandidates(fixture.ctx, 1, [total()]);
-    const { html } = await page("/pruefen");
-    expect(html).toContain("1.234,56");
-    expect(html).toContain("<mark>Total   1.234,56 EUR</mark>");
-    expect(html).toContain("&lt;img src=x");
-    expect(html).not.toContain("<img src=x");
-    expect(html).toContain("In Paperless steht noch nichts");
-    expect(html).toMatch(/value="offen" checked/);
-    expect(html).not.toMatch(/value="uebernehmen" checked/);
-  });
-  it("saves each decision on its own", async () => {
-    start();
-    const number = { ...total(), field: "custom:invoice_number", value: "12345" };
-    number.checks = { ...number.checks, customFieldId: 103 };
-    const date = { field: "created", value: "2026-11-02", passed: false };
-    await applyCandidates(fixture.ctx, 1, [total(), number, date]);
-    const [first, second, third] = heldChanges(fixture.ctx, 1);
-    expect((await post("/pruefen/dokumente/1", {})).status).toBe(400);
-    const response = await post("/pruefen/dokumente/1", {
-      [`wahl-${first?.id}`]: "uebernehmen",
-      [`wahl-${second?.id}`]: "verwerfen",
-      [`wahl-${third?.id}`]: "offen",
-    });
-    expect(response.headers.get("location")).toBe("/pruefen?meldung=gespeichert");
-    expect(doc()).toMatchObject({
-      custom_fields: [{ field: 101, value: "1234.56" }],
-      created: "2026-11-21",
-    });
-    expect(heldChanges(fixture.ctx, 1)).toMatchObject([{ field_name: "created" }]);
-    expect((await page("/pruefen?meldung=gespeichert")).html).toContain("ist gespeichert");
-  });
-  it("lets a person pick the sender the service could not find", async () => {
-    start();
-    fixture.catalog.correspondents.push({ id: 7, name: "Stadtwerke" });
-    await applyCandidates(fixture.ctx, 1, [sender(null)]);
-    const [change] = heldChanges(fixture.ctx, 1);
-    const { html } = await page("/pruefen");
-    expect(html).toContain("nicht erkannt");
-    expect(html).toContain('<option value="7">Stadtwerke</option>');
-    const save = (entry: string) =>
-      post("/pruefen/dokumente/1", {
-        [`wahl-${change?.id}`]: "uebernehmen",
-        [`eintrag-${change?.id}`]: entry,
-      });
-    const nothing = await save("");
-    expect(nothing.status).toBe(400);
-    expect(await nothing.text()).toContain("Wähle erst einen Eintrag");
-    expect((await save("999")).status).toBe(502);
-    expect((await save("7")).status).toBe(303);
-    expect(doc().correspondent).toBe(7);
-  });
-  it("takes a picked entry as a decision even if the switch was left alone", async () => {
-    start();
-    fixture.catalog.correspondents.push({ id: 7, name: "Stadtwerke" });
-    await applyCandidates(fixture.ctx, 1, [sender(1)]);
-    const [change] = heldChanges(fixture.ctx, 1);
-    const save = (entry: string) =>
-      post("/pruefen/dokumente/1", {
-        [`wahl-${change?.id}`]: "offen",
-        [`eintrag-${change?.id}`]: entry,
-      });
-    // The proposed entry is preselected in the list, so it says nothing.
-    expect((await save("1")).status).toBe(400);
-    expect((await save("7")).status).toBe(303);
-    expect(doc().correspondent).toBe(7);
-  });
-  it("says so when a value changed in Paperless in the meantime", async () => {
-    start();
-    await applyCandidates(fixture.ctx, 1, [total()]);
-    const [change] = heldChanges(fixture.ctx, 1);
-    doc().custom_fields = [{ field: 101, value: "9.00" }];
-    const response = await post("/pruefen/dokumente/1", { [`wahl-${change?.id}`]: "uebernehmen" });
-    expect(response.headers.get("location")).toBe("/pruefen?meldung=teilweise");
-    expect(doc().custom_fields).toEqual([{ field: 101, value: "9.00" }]);
-  });
-  it.each([
-    ["neu", {}, "Acme Versand"],
-    ["1", {}, "Acme GmbH"],
-    ["anderer", { eintrag: "7" }, "Stadtwerke"],
-    ["leer", {}, undefined],
-  ])("decides a new name with %s", async (wahl, extra, expected) => {
-    start();
-    fixture.catalog.correspondents.push({ id: 7, name: "Stadtwerke" });
-    const name = "Acme Versand";
-    await applyCandidates(fixture.ctx, 1, [
-      { ...sender(), value: name, newEntity: { kind: "correspondent", name } },
-    ]);
-    const { id } = fixture.db.prepare("SELECT * FROM proposals").get() as Proposal;
-    const { html } = await page("/pruefen");
-    expect(html).toContain("Neuer Absender");
-    expect(html).toContain("Acme GmbH");
-    const url = `/pruefen/namen/${id}`;
-    if (wahl === "anderer") expect((await post(url, { wahl })).status).toBe(400);
-    expect((await post(url, { wahl, ...extra })).status).toBe(303);
-    const chosen = fixture.catalog.correspondents.find((entry) => entry.id === doc().correspondent);
-    expect(chosen?.name).toBe(expected);
-    expect((await post(url, { wahl })).status).toBe(409);
-  });
-  it("decides links and does not ask again", async () => {
-    start();
-    const link = {
-      field: "link:related:2",
-      value: true,
-      passed: false,
-      checks: { customFieldId: 200, linkTarget: 2 },
-    };
-    await applyCandidates(fixture.ctx, 1, [link]);
-    const [change] = heldChanges(fixture.ctx, 1);
-    expect((await page("/pruefen")).html).toContain("Gehören diese beiden Dokumente zusammen?");
-    const url = `/pruefen/verknuepfungen/${change?.id}`;
-    expect((await post(url, { wahl: "vielleicht" })).status).toBe(400);
-    expect((await post(url, { wahl: "ja" })).status).toBe(303);
-    expect(doc().custom_fields).toEqual([{ field: 200, value: [2] }]);
-    expect((await post(url, { wahl: "nein" })).status).toBe(409);
-  });
-  it("stays usable when a document was deleted, and forgets it later", async () => {
-    start();
-    fixture.docs.set(2, document(2));
-    for (const id of [1, 2]) await applyCandidates(fixture.ctx, id, [total()]);
-    fixture.docs.delete(2);
-    const { html } = await page("/pruefen");
-    expect(html).toContain("1.234,56");
-    expect(html).not.toContain("disabled");
+  it("can be stopped, and what has started is finished", async () => {
+    oldArchive(3);
     await syncArchive(fixture.ctx);
-    expect(heldChanges(fixture.ctx, 2)).toEqual([]);
-    expect(heldChanges(fixture.ctx, 1)).toHaveLength(1);
+    startBackfill(fixture.ctx, 3);
+    updateJob(fixture.db, jobs()[0]?.id ?? "", { state: "running", attempts: 1 });
+    expect((await post("/altbestand/anhalten")).status).toBe(303);
+    expect(jobs()).toMatchObject([{ state: "running" }]);
   });
-  it("stays readable but locked while Paperless is unreachable", async () => {
-    start();
-    await applyCandidates(fixture.ctx, 1, [total()]);
-    fixture.fail = () => respond({}, 502);
-    const { html } = await page("/pruefen");
-    expect(html).toContain("Paperless antwortet nicht");
-    expect(html).toContain("Total 1.234,56 EUR");
-    expect(html).toMatch(/<fieldset disabled/);
-    const [change] = heldChanges(fixture.ctx, 1);
-    const response = await post("/pruefen/dokumente/1", { [`wahl-${change?.id}`]: "uebernehmen" });
-    expect(response.status).toBe(502);
-    expect(await response.text()).toContain("vermutlich antwortet Paperless nicht");
-    expect(heldChanges(fixture.ctx, 1)).toHaveLength(1);
+  it("can be picked by hand, also a second time", async () => {
+    oldArchive(3);
+    await syncArchive(fixture.ctx);
+    const { html } = await page("/verlauf?stand=offen");
+    expect(html).toContain('action="/dokumente/2/bearbeiten"');
+    expect((await page("/verlauf")).html).not.toContain("Dokument 2");
+    expect((await post("/dokumente/2/bearbeiten")).status).toBe(303);
+    expect((await post("/dokumente/2/bearbeiten")).status).toBe(409);
+    expect((await post("/dokumente/77/bearbeiten")).status).toBe(409);
+    updateJob(fixture.db, jobs()[0]?.id ?? "", { state: "done" });
+    expect((await page("/verlauf")).html).toContain("Noch einmal bearbeiten");
+    expect((await post("/dokumente/2/bearbeiten")).status).toBe(303);
+    expect(jobs()).toHaveLength(2);
+  });
+  it("get their text back when a person gives up on Mistral", async () => {
+    oldArchive(1);
+    doc().content = "Alter Text";
+    await syncArchive(fixture.ctx);
+    startBackfill(fixture.ctx, 1);
+    const worker = new Worker(fixture.ctx);
+    await worker.tick();
+    doc().content = "[OCR blocked: Mistral answered HTTP 422]";
+    await worker.tick();
+    updateJob(fixture.db, jobs("ocr")[0]?.id ?? "", { lease_expires_at: "2020-01-01" });
+    await worker.tick();
+    expect((await page("/verlauf")).html).toContain("Alten Text behalten");
+    const [job] = jobs("ocr");
+    expect((await post(`/verlauf/${job?.id}/ohne-text`)).status).toBe(303);
+    expect(doc().content).toBe("Alter Text");
+    expect(countStandings(fixture.ctx)).toMatchObject({ fertig: 1 });
+    await worker.tick();
+    expect(fixture.providerCalls("decision.test")).toHaveLength(0);
   });
 });
 describe("history", () => {
-  it("shows what was written, finds documents and explains trouble", async () => {
+  it("shows what was written, what was there before, and why", async () => {
     start();
-    doc().title = "Rechnung <b>";
-    fixture.docs.set(2, document(2, { title: "Scan", content: "[OCR blank]" }));
-    await new Worker(fixture.ctx).tick();
-    await syncArchive(fixture.ctx, 0);
-    const all = await page("/verlauf");
-    expect(all.html).toContain("Rechnung &lt;b>".replace(">", "&gt;"));
-    expect(all.html).toContain("Dokumenttyp");
-    expect(all.html).toContain("keine Schrift gefunden");
-    expect((await page("/verlauf?stand=fertig&q=scan")).html).toContain("Kein Dokument passt");
-    expect((await page("/verlauf?q=2")).html).toContain("Nr. 2");
-    expect((await page("/verlauf?stand=quatsch&anzahl=x")).status).toBe(200);
+    doc().correspondent = 42;
+    await applyCandidates(fixture.ctx, 1, [
+      {
+        field: "custom:total",
+        value: "1234.56",
+        evidenceQuote: 'Total <img src=x onerror="alert(1)">',
+        checks: { customFieldId: 101 },
+      },
+      {
+        field: "correspondent",
+        value: 1,
+        checks: { displayValue: "Acme GmbH", previousName: "Falscher Absender" },
+      },
+    ]);
+    await syncArchive(fixture.ctx);
+    updateJob(fixture.db, jobs()[0]?.id ?? "", { state: "done" });
+    const { html } = await page("/verlauf");
+    expect(html).toContain("Falscher Absender");
+    expect(html).toContain("Acme GmbH");
+    expect(html).toContain("&lt;img src=x");
+    expect(html).not.toContain("<img src=x");
   });
-  it("tries again on request, or finishes a document without text for good", async () => {
+  it("finds documents and explains trouble", async () => {
     start();
-    doc().content = "[OCR blank]";
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    const job = fixture.db.prepare("SELECT * FROM jobs WHERE stage='ocr'").get() as Job;
-    expect((await post(`/verlauf/${job.id}/erneut`)).status).toBe(303);
-    expect(getJob(fixture.db, job.id)?.state).toBe("queued");
-    expect((await post(`/verlauf/${job.id}/erneut`)).status).toBe(409);
-    updateJob(fixture.db, job.id, { state: "failed" });
-    expect((await post(`/verlauf/${job.id}/ohne-text`)).status).toBe(303);
-    await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("done");
-    expect(doc().tags).toEqual([99]);
-    expect(countStandings(fixture.ctx)).toMatchObject({ fertig: 1, offen: 0 });
-    expect((await post(`/verlauf/${job.id}/ohne-text`)).status).toBe(409);
-    // Asking for the document again is a new request.
-    doc().tags = [99, 10];
-    await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("failed");
+    fixture.docs.set(2, document(2, { title: "Stromrechnung" }));
+    await syncArchive(fixture.ctx);
+    const failed = jobs().find(({ doc_id }) => doc_id === 2);
+    updateJob(fixture.db, failed?.id ?? "", {
+      state: "failed",
+      last_error: "The language model did not return the requested structure",
+    });
+    const { html } = await page("/verlauf?q=strom&stand=fehler");
+    expect(html).toContain("Stromrechnung");
+    expect(html).toContain("keine brauchbare Antwort");
+    expect((await page("/verlauf?q=nichts")).html).toContain("Kein Dokument passt");
+    expect((await post(`/verlauf/${failed?.id}/erneut`)).status).toBe(303);
+    expect(getJob(fixture.db, failed?.id ?? "")?.state).toBe("queued");
+    expect((await post(`/verlauf/${failed?.id}/erneut`)).status).toBe(409);
+    expect((await post(`/verlauf/${failed?.id}/ohne-text`)).status).toBe(409);
     expect((await post("/verlauf/nope/erneut")).status).toBe(400);
+  });
+  it("puts values and errors into words", () => {
+    const change = (values: Partial<Change>) =>
+      ({
+        field_name: "correspondent",
+        original_value_json: null,
+        proposed_value_json: null,
+        check_results_json: null,
+        ...values,
+      }) as Change;
+    expect(valueText("EUR1234.56", "custom:total", "monetary")).toBe("1.234,56 €");
+    const created = change({ check_results_json: '{"created":true,"displayValue":"Neu"}' });
+    expect(newText(created)).toBe("Neu (neu angelegt)");
+    expect(previousText(created)).toBe("kein Wert");
+    expect(previousText(change({ field_name: "tag:x", original_value_json: "false" }))).toBe(
+      "nicht gesetzt",
+    );
+    expect(explain("LLM: HTTP 401").title).toBe("Das Lesemodell lehnt den Zugang ab");
+    expect(explain("Something else").text).toBe("Technische Meldung: Something else");
   });
 });
 describe("settings", () => {
-  it("lists the fields of Paperless and never shows a key", async () => {
+  it("lists models and fields and never shows a key", async () => {
     start(
       (config) => {
-        config.fields.total = { documentTypes: ["Invoice"], ignore: false };
-        config.fields.paid = { ignore: true };
+        config.fields = {
+          total: { documentTypes: ["Invoice"], ignore: false },
+          paid: { ignore: true },
+        };
       },
       { paperlessToken: "never-show-this", decisionApiKey: "never-show-this" },
     );
     const { html } = await page("/einstellungen");
-    expect(html).toContain("mistral-ocr-latest");
-    expect(html).toContain("invoice_number");
-    expect(html).toContain("bleibt dir überlassen");
-    expect(html).toContain("fehlt");
     expect(html).not.toContain("never-show-this");
+    expect(html).toContain("fixture-check");
+    expect(html).toContain("bleibt dir überlassen");
+    expect(html).toContain("Invoice");
     fixture.fail = () => respond({}, 502);
-    expect((await page("/einstellungen")).html).toContain("nicht abrufen");
+    expect((await page("/einstellungen")).html).toContain("lassen sich gerade nicht abrufen");
   });
 });
 describe("command line", () => {
   it("compares decisions with existing metadata without writing", async () => {
     start();
-    fixture.docs.set(1, document(1, { correspondent: 1, document_type: 2 }));
-    fixture.docs.set(2, document(2, { correspondent: 9, content: "[OCR blank]" }));
+    fixture.docs.set(1, document(1, { document_type: 2, tags: [99, 20] }));
     expect(await runCommand(["calibrate"], fixture.ctx)).toMatchObject({
       documents: 1,
       usage: { calls: 1, inputTokens: 100, outputTokens: 10 },
-      fields: { correspondent: { known: 1, sure: 1, right: 1, precision: 1 } },
+      fields: { document_type: { known: 1, sure: 1, right: 1, precision: 1 } },
     });
-    expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
     expect(
-      fixture.calls.some(({ url, method }) => url.host === "paperless.test" && method !== "GET"),
-    ).toBe(false);
+      fixture.calls.every(({ url, method }) => method === "GET" || url.host !== "paperless.test"),
+    ).toBe(true);
   });
   it("rejects removed and unknown commands", async () => {
     start();
-    for (const command of ["reconcile", "consolidate", "undo", "unknown"])
-      await expect(runCommand([command], fixture.ctx)).rejects.toThrow("Unknown");
+    for (const command of ["consolidate", "reconcile", "undo", "nope"])
+      await expect(runCommand([command], fixture.ctx)).rejects.toThrow("Unknown command");
   });
 });
