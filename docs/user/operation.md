@@ -140,8 +140,11 @@ Mistral.
 - `ocr`, `stagingMode: dependency_aware` and `polling.maxAttempts` are ignored with a
   startup warning for one release. Remove them after the new version runs, not before:
   1.0.0 requires `ocr`.
-- The new version does not start while 1.0.0 still has documents waiting for OCR. Let
-  1.0.0 finish them first. Nothing is changed until then.
+- The new version does not start while 1.0.0 has unfinished OCR. The error lists the
+  documents, and nothing is changed. Start 1.0.0 again and let it finish them. A
+  document in state `uncertain` needs a confirmed retry there. For a document that no
+  longer exists, stop the service and run this on its database:
+  `UPDATE sources SET ocr_status='skipped' WHERE doc_id=<id>; UPDATE jobs SET state='failed' WHERE stage='ocr' AND doc_id=<id>;`
 - `MISTRAL_API_KEY` is no longer read. The key belongs to Paperless.
 
 The database migration deletes OCR state, aliases, merge proposals and catalog

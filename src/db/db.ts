@@ -26,15 +26,14 @@ export function openDb(path = "./data/paperless.db"): DB {
 function refuseUnfinishedOcr(db: DB) {
   const waiting = db
     .prepare(
-      `SELECT count(*) FROM (
-        SELECT doc_id FROM sources WHERE ocr_status NOT IN ('done','failed','skipped')
-        UNION SELECT doc_id FROM jobs WHERE stage='ocr' AND state NOT IN ('done','failed'))`,
+      `SELECT doc_id FROM sources WHERE ocr_status NOT IN ('done','failed','skipped')
+        UNION SELECT doc_id FROM jobs WHERE stage='ocr' AND state NOT IN ('done','failed')`,
     )
     .pluck()
-    .get();
-  if (waiting)
+    .all();
+  if (waiting.length)
     throw new Error(
-      `${waiting} documents still wait for OCR in version 1.0.0. Let it finish them before the upgrade. Nothing was changed.`,
+      `version 1.0.0 has not finished the OCR of ${waiting.length} documents: ${waiting.join(", ")}. See "Upgrading from 1.0.0" in docs/user/operation.md. Nothing was changed.`,
     );
 }
 /** Version 1.0.0 ignored legal forms in these keys. What a person decided for a name must be found.

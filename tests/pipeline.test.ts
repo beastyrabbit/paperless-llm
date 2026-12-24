@@ -296,6 +296,11 @@ describe("value checks", () => {
     expect(fixture.providerCalls("decision.test")).toHaveLength(1);
     expect(asked()).toHaveLength(2);
   });
+  it("reads the end of a period as a date, not as a negative number", async () => {
+    fixture = new Fixture();
+    const end = reading("date", "2025-12-31", "31.12.2025");
+    expect((await run(end, "Zeitraum 01.01.-31.12.2025"))[0]?.passed).toBe(true);
+  });
   it("checks the meaning of every date", async () => {
     fixture = new Fixture();
     fixture.decide = () => 0.1;

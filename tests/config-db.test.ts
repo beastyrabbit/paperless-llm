@@ -162,7 +162,7 @@ describe("database", () => {
     db.exec(
       "INSERT INTO jobs(id,idempotency_key,doc_id,stage,state,config_hash,created_at,updated_at) VALUES('j','k',2,'ocr','retry_wait','h','t','t')",
     );
-    expect(() => migrate(db)).toThrow("2 documents still wait for OCR");
+    expect(() => migrate(db)).toThrow("OCR of 2 documents: 1, 2.");
     expect(db.pragma("user_version", { simple: true })).toBe(2);
     db.exec("UPDATE sources SET ocr_status='failed'; UPDATE jobs SET state='done'");
     migrate(db);

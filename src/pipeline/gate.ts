@@ -32,7 +32,7 @@ function plain(text: string) {
 function splitsNumber(text: string, position: number) {
   const left = text.slice(Math.max(0, position - 2), position);
   const right = text.slice(position, position + 2);
-  if (/^\d/.test(right)) return /(?:\d|\d[.,]|(?:^|[^\p{L}\p{N}])[-+])$/u.test(left);
+  if (/^\d/.test(right)) return /(?:\d|\d[.,]|(?:^|[^\p{L}\p{N}.])[-+])$/u.test(left);
   return /^[.,]\d/.test(right) && /\d$/.test(left);
 }
 export function groundedRange(text: string, quote: string): { start: number; end: number } | null {
