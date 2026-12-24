@@ -128,6 +128,21 @@ describe("one document", () => {
     expect(jobs()).toMatchObject([{ state: "done" }]);
     expect(heldChanges(fixture.ctx, 1)).toEqual([]);
   });
+  it("recognises its own title after the answer of Paperless was lost", async () => {
+    setup();
+    fixture.fail = (_url, init) => {
+      if (init.method !== "PATCH" || !String(init.body).includes("title")) return;
+      Object.assign(doc(), JSON.parse(String(init.body)));
+      return respond({}, 503);
+    };
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "retry_wait" }]);
+    fixture.fail = undefined;
+    runNow(jobs()[0]);
+    await worker.tick();
+    const row = fixture.db.prepare("SELECT status FROM changes WHERE field_name='title'");
+    expect(row.pluck().all()).toEqual(["applied"]);
+  });
   it("keeps a title a person wrote without asking about it", async () => {
     setup({ title: "Mein Titel" });
     await worker.tick();

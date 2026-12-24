@@ -216,6 +216,7 @@ describe("new names", () => {
     fixture.docs.delete(2);
     await acceptProposal(fixture.ctx, proposal().id);
     for (const id of [1, 3]) expect(fixture.docs.get(id)?.correspondent).toBeGreaterThan(0);
+    expect(held(2)).toEqual([]);
   });
   it("does not overwrite a sender that was set while the proposal waited", async () => {
     const doc = setup();

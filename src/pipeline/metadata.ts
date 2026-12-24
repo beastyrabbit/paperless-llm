@@ -88,7 +88,9 @@ async function read(
   const title = typed.extraction.title?.trim().slice(0, 128);
   const proposed: Candidate = { field: "title", value: title, passed: true };
   // Every title differs from one a person wrote. Asking about each of them helps nobody.
-  const titles = title && !humanOwned(ctx, doc, proposed) ? [proposed] : [];
+  // The same title may be an own write whose answer was lost.
+  const keep = title && (doc.title === title || !humanOwned(ctx, doc, proposed));
+  const titles = keep ? [proposed] : [];
   await applyCandidates(
     ctx,
     doc.id,

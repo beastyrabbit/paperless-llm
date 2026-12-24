@@ -1,6 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
+import { proposalKey } from "../pipeline/shortlist.js";
 
 export type DB = Database.Database;
 export function openDb(path = "./data/paperless.db"): DB {
@@ -25,7 +26,9 @@ export function openDb(path = "./data/paperless.db"): DB {
 function refuseUnfinishedOcr(db: DB) {
   const waiting = db
     .prepare(
-      "SELECT count(*) FROM sources WHERE ocr_status IN ('discovered','running','result_saved','pending_write')",
+      `SELECT count(*) FROM (
+        SELECT doc_id FROM sources WHERE ocr_status NOT IN ('done','failed','skipped')
+        UNION SELECT doc_id FROM jobs WHERE stage='ocr' AND state NOT IN ('done','failed'))`,
     )
     .pluck()
     .get();
@@ -33,6 +36,16 @@ function refuseUnfinishedOcr(db: DB) {
     throw new Error(
       `${waiting} documents still wait for OCR in version 1.0.0. Let it finish them before the upgrade. Nothing was changed.`,
     );
+}
+/** Version 1.0.0 ignored legal forms in these keys. What a person decided for a name must be found. */
+function renewProposalKeys(db: DB) {
+  const proposals = db
+    .prepare(
+      "SELECT id,entity_kind kind,json_extract(payload_json,'$.name') name FROM proposals WHERE entity_kind<>'tag'",
+    )
+    .all() as { id: string; kind: string; name: string | null }[];
+  const update = db.prepare("UPDATE proposals SET dedup_key=? WHERE id=?");
+  for (const { id, kind, name } of proposals) if (name) update.run(proposalKey(kind, name), id);
 }
 export function migrate(db: DB, directory = new URL("./migrations/", import.meta.url)) {
   const files = readdirSync(directory)
@@ -47,6 +60,7 @@ export function migrate(db: DB, directory = new URL("./migrations/", import.meta
     if (version === 3) refuseUnfinishedOcr(db);
     db.transaction(() => {
       db.exec(readFileSync(new URL(file, directory), "utf8"));
+      if (version === 3) renewProposalKeys(db);
       db.pragma(`user_version = ${version}`);
     })();
   }

@@ -16,6 +16,8 @@ export function normalize(value: string, keepLegalForm = false): string {
     .trim()
     .replace(/\s+/g, " ");
 }
+/** Muster GmbH and Muster AG are two senders, so a decision about one says nothing about the other. */
+export const proposalKey = (kind: string, name: string) => `new:${kind}:${normalize(name, true)}`;
 export function trigrams(value: string): Set<string> {
   const text = `  ${normalize(value)}  `;
   return new Set(

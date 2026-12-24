@@ -118,12 +118,12 @@ describe("database", () => {
       INSERT INTO aliases VALUES('a','tag',1,'A','B','b','name','t');
       INSERT INTO jobs(id,idempotency_key,doc_id,stage,state,config_hash,created_at,updated_at) VALUES
         ('j1','k1',1,'metadata','done','h','t','t'),
-        ('j2','k2',1,'ocr','uncertain','h','t','t'),
+        ('j2','k2',1,'ocr','failed','h','t','t'),
         ('j3','k3',0,'consolidation','done','h','t','t');
       INSERT INTO proposals(id,proposal_kind,entity_kind,dedup_key,payload_json,status,created_at) VALUES
         ('p1','new_entity','tag','new','{"name":"N"}','pending','t'),
         ('p2','merge','tag','merge','{}','approved','t'),
-        ('p3','new_entity','correspondent','new:correspondent:n','{"name":"N"}','pending','t');
+        ('p3','new_entity','correspondent','new:correspondent:n','{"name":"N GmbH"}','pending','t');
       INSERT INTO changes(id,doc_id,proposal_id,kind,field_name,status,verified_at,created_at) VALUES
         ('c1',1,'p1','document_field','tag:N','staged',NULL,'t'),
         ('c2',1,'p2','consolidation_merge','correspondent','applied','t','t'),
@@ -139,6 +139,8 @@ describe("database", () => {
     expect(ids("jobs")).toEqual(["j1"]);
     expect(ids("proposals")).toEqual(["p3"]);
     expect(ids("changes")).toEqual(["c2", "c5"]);
+    const key = db.prepare("SELECT dedup_key FROM proposals").pluck().get();
+    expect(key).toBe("new:correspondent:n gmbh");
     expect(db.pragma("foreign_key_check")).toEqual([]);
     expect(db.pragma("user_version", { simple: true })).toBe(3);
     recordChange(db, { docId: 2, field: "title", original: "", proposed: "New" });
@@ -153,9 +155,13 @@ describe("database", () => {
     const db = new Database(":memory:");
     migrate(db, pathToFileURL(`${directory}/`));
     db.exec("INSERT INTO sources(doc_id,ocr_status,updated_at) VALUES(1,'discovered','t')");
-    expect(() => migrate(db)).toThrow("1 documents still wait for OCR");
+    // While its page budget is used up, 1.0.0 knows a document only by its job.
+    db.exec(
+      "INSERT INTO jobs(id,idempotency_key,doc_id,stage,state,config_hash,created_at,updated_at) VALUES('j','k',2,'ocr','retry_wait','h','t','t')",
+    );
+    expect(() => migrate(db)).toThrow("2 documents still wait for OCR");
     expect(db.pragma("user_version", { simple: true })).toBe(2);
-    db.exec("UPDATE sources SET ocr_status='failed'");
+    db.exec("UPDATE sources SET ocr_status='failed'; UPDATE jobs SET state='done'");
     migrate(db);
     expect(db.pragma("user_version", { simple: true })).toBe(3);
   });

@@ -3,8 +3,7 @@ import type { DocumentPatch, PaperlessDocument } from "../paperless/client.js";
 import { empty, equal, HttpError, json, now, parseJson } from "../util.js";
 import type { Candidate, Context } from "./context.js";
 import type { NamedKind } from "./decide.js";
-import { proposalKey } from "./resolve.js";
-import { normalize } from "./shortlist.js";
+import { normalize, proposalKey } from "./shortlist.js";
 
 type Checks = Record<string, unknown>;
 const checksOf = (change: Change) => parseJson<Checks>(change.check_results_json, {});
@@ -346,16 +345,22 @@ export async function rejectProposal(ctx: Context, proposalId: string) {
       .prepare("UPDATE changes SET status='rejected' WHERE proposal_id=? AND status='staged'")
       .run(proposalId);
   })();
-  await forEachDocument(changes, ({ doc_id }) => afterReview(ctx, Number(doc_id)));
+  await forEachDocument(ctx, changes, ({ doc_id }) => afterReview(ctx, Number(doc_id)));
 }
 /** A document that was deleted or cannot be written does not keep the others from continuing. */
-async function forEachDocument(changes: Change[], action: (change: Change) => Promise<unknown>) {
+async function forEachDocument(
+  ctx: Context,
+  changes: Change[],
+  action: (change: Change) => Promise<unknown>,
+) {
   const errors: unknown[] = [];
+  const reject = ctx.db.prepare("UPDATE changes SET status='rejected' WHERE id=?");
   for (const change of changes)
     try {
       await action(change);
     } catch (error) {
-      if (!(error instanceof HttpError && error.status === 404)) errors.push(error);
+      if (error instanceof HttpError && error.status === 404) reject.run(change.id);
+      else errors.push(error);
     }
   if (errors.length) throw errors[0];
 }
@@ -379,6 +384,6 @@ export async function acceptProposal(ctx: Context, proposalId: string, mappedId?
         change.id,
       );
   })();
-  await forEachDocument(changes, ({ id, doc_id }) => approveReview(ctx, Number(doc_id), [id]));
+  await forEachDocument(ctx, changes, ({ id, doc_id }) => approveReview(ctx, Number(doc_id), [id]));
   return { resolved: changes.length };
 }
