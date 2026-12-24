@@ -54,6 +54,7 @@ export async function linkDocuments(ctx: Context, dryRun = false): Promise<LinkR
     "SELECT 1 FROM changes WHERE (doc_id=? AND field_name=?) OR (doc_id=? AND field_name=?)",
   );
   const heldDocuments = new Set<number>();
+  if (!dryRun) report.linked += await resumeLinks(ctx, byId, busy);
   for (const { name, rule, linkField, matchFields } of rules) {
     const matches = await matchLinks(documents, matchFields, rule);
     report.tooCommon += matches.tooCommon;
@@ -112,6 +113,29 @@ export async function linkDocuments(ctx: Context, dryRun = false): Promise<LinkR
     for (const docId of heldDocuments) await ctx.paperless.modifyTags(docId, [tag.id], []);
   }
   return report;
+}
+
+/** Finishes certain links that a failed run had recorded but not confirmed. */
+async function resumeLinks(
+  ctx: Context,
+  byId: Map<number, PaperlessDocument>,
+  busy: Set<number>,
+): Promise<number> {
+  const unfinished = new Map<number, Change[]>();
+  for (const change of ctx.db
+    .prepare(
+      "SELECT * FROM changes WHERE field_name LIKE 'link:%' AND status IN ('staged','failed') AND json_extract(check_results_json,'$.candidatePassed')=1 ORDER BY rowid",
+    )
+    .all() as Change[]) {
+    const docId = Number(change.doc_id);
+    const target = Number(change.field_name.split(":").at(-1));
+    if (!byId.has(docId) || !byId.has(target) || busy.has(docId) || busy.has(target)) continue;
+    unfinished.set(docId, [...(unfinished.get(docId) ?? []), change]);
+  }
+  let linked = 0;
+  for (const [docId, changes] of unfinished)
+    linked += (await applyChanges(ctx, docId, changes)).applied;
+  return linked;
 }
 
 /** Runs on its own timer. Metadata processing neither waits for it nor fails with it. */

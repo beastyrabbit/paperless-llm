@@ -43,9 +43,7 @@ export async function matchLinks(
   // Index the numbers by one chunk, so a document is only searched for numbers it can contain.
   const byChunk = new Map<string, string[]>();
   for (const [key, entry] of owners) {
-    const longest = [...entry.chunks].sort((a, b) => b.length - a.length)[0] ?? key;
-    // The text may also print the number without its separators.
-    for (const chunk of new Set([longest, key]))
+    for (const chunk of printedChunks(entry.chunks))
       byChunk.set(chunk, [...(byChunk.get(chunk) ?? []), key]);
   }
   const mentions = new Map<string, Map<number, string>>();
@@ -89,6 +87,21 @@ export async function matchLinks(
       }
   }
   return { pairs: [...pairs.values()], tooCommon };
+}
+/**
+ * RE-2026-0012 may be printed as RE2026-0012 or RE-20260012. However the separators are dropped,
+ * one printed chunk is a run of neighbouring parts that contains the longest part.
+ */
+function printedChunks(parts: string[]): Set<string> {
+  const longest = parts.reduce(
+    (best, part, i) => (part.length > (parts[best]?.length ?? 0) ? i : best),
+    0,
+  );
+  const runs = new Set<string>();
+  for (let start = 0; start <= longest; start++)
+    for (let end = longest + 1; end <= parts.length; end++)
+      runs.add(parts.slice(start, end).join(""));
+  return runs;
 }
 function findQuote(text: string, parts: string[]): string | null {
   if (!parts.length) return null;

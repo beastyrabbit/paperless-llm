@@ -41,13 +41,13 @@ function humanOwned(ctx: Context, doc: PaperlessDocument, field: Candidate) {
   if (empty(current)) return false;
   // False is a meaningful boolean; tags are compared individually, never as a whole array.
   if (field.field.startsWith("tag:") && current === false) return false;
-  // Paperless falls back to the import day when it finds no date in the text.
-  if (field.field === "created" && current === doc.added.slice(0, 10)) return false;
   const last = ctx.db
     .prepare(
       "SELECT * FROM changes WHERE doc_id=? AND field_name=? AND status='applied' AND verified_at IS NOT NULL ORDER BY applied_at DESC, rowid DESC LIMIT 1",
     )
     .get(doc.id, field.field) as Change | undefined;
+  // Paperless falls back to the import day when it finds no date in the text.
+  if (!last && field.field === "created" && current === doc.added.slice(0, 10)) return false;
   if (!last || !equal(current, parseJson(last.proposed_value_json, null))) return true;
   // A value someone approved in review is their decision, even though this service wrote it.
   return parseJson<{ approved?: boolean }>(last.check_results_json, {}).approved === true;
@@ -186,6 +186,19 @@ async function writeChanges(ctx: Context, docId: number, changes: Change[], expl
     };
   return { applied: accepted.length, conflicts };
 }
+/**
+ * Paperless may have stored a value although its answer was lost. Without this, the retry would
+ * find the value in place and later runs would take it for a human edit. Rows that waited for
+ * review are left out: there a person may have typed the same value.
+ */
+function confirmLandedWrite(ctx: Context, docId: number, field: Candidate) {
+  const time = now();
+  ctx.db
+    .prepare(
+      "UPDATE changes SET status='applied',applied_at=?,verified_at=? WHERE doc_id=? AND field_name=? AND proposed_value_json=? AND status IN ('staged','failed') AND json_extract(check_results_json,'$.candidatePassed')=1 AND json_extract(check_results_json,'$.humanConflict')=0 AND json_extract(check_results_json,'$.dependencyBlocked')=0",
+    )
+    .run(time, time, docId, field.field, json(field.value ?? null));
+}
 export async function applyCandidates(ctx: Context, docId: number, fields: Candidate[]) {
   const doc = await ctx.paperless.getDocument(docId);
   const type = fields.find((field) => field.field === "document_type");
@@ -210,7 +223,10 @@ export async function applyCandidates(ctx: Context, docId: number, fields: Candi
   for (const field of fields) {
     const current = fieldValue(doc, field.field, field.checks);
     if (absent(field)) continue;
-    if (equal(current, field.value) && !field.newEntity && field.passed) continue;
+    if (equal(current, field.value) && !field.newEntity && field.passed) {
+      confirmLandedWrite(ctx, docId, field);
+      continue;
+    }
     let proposal: Proposal | undefined;
     if (field.newEntity)
       proposal = propose(

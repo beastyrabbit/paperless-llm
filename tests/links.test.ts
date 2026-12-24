@@ -13,7 +13,7 @@ afterEach(() => {
   vi.useRealTimers();
   fixture?.close();
 });
-const rule = { matchFields: ["invoice_number"], minLength: 6, maxGroupSize: 3 };
+const rule = { matchFields: ["invoice_number"], minLength: 6, maxGroupSize: 6 };
 const owner = (id: number, number: string, correspondent: number | null = 1) =>
   document(id, {
     content: "Invoice",
@@ -49,15 +49,18 @@ describe("link matching", () => {
       owner(1, "RE-2026-0012"),
       mention(2, "Rechnung RE 2026/0012"),
       mention(12, "Verwendungszweck RE20260012"),
+      mention(13, "Rechnung RE2026-0012"),
+      mention(14, "Rechnung RE-20260012"),
       mention(3, "XRE-2026-0012 und RE-2026-00121"),
       owner(4, "12345"),
       mention(5, "PLZ 12345"),
-      ...[6, 7, 8, 9].map((id) => owner(id, "KD-777777")),
+      ...[6, 7, 8, 9, 15, 16, 17].map((id) => owner(id, "KD-777777")),
       owner(10, "ohne Ziffern"),
       mention(11, "ohne Ziffern"),
     ];
     const result = await matchLinks(documents, [103], rule);
-    expect(result).toEqual({
+    expect(result.pairs.map((pair) => pair.doc)).toEqual([2, 12, 13, 14]);
+    expect({ ...result, pairs: result.pairs.slice(0, 2) }).toEqual({
       tooCommon: 1,
       pairs: [
         {
@@ -123,6 +126,21 @@ describe("link run", () => {
     if (doc) doc.custom_fields = [];
     expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0, held: 0 });
     expect(links(2)).toBeUndefined();
+  });
+  it("finishes a link whose write failed in the previous run", async () => {
+    setup();
+    let lost = true;
+    fixture.fail = (_url, init) => (init.method === "PATCH" && lost ? respond({}, 503) : undefined);
+    await expect(linkDocuments(fixture.ctx)).rejects.toThrow("503");
+    lost = false;
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 1 });
+    expect(links(2)).toEqual([1]);
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0 });
+    expect(
+      fixture.db
+        .prepare("SELECT status FROM changes WHERE field_name='link:related:1' AND doc_id=2")
+        .all(),
+    ).toEqual([{ status: "applied" }]);
   });
   it("does not lose a field when metadata and links are written at the same time", async () => {
     setup();

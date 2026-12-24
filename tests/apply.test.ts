@@ -107,6 +107,40 @@ describe("dependency-aware apply", () => {
     expect(fixture.docs.get(2)?.created).toBe("2026-10-30");
     expect(staged()).toMatchObject([{ doc_id: 2, field_name: "created" }]);
   });
+  it("keeps an approved date even if it is the import day", async () => {
+    fixture = new Fixture();
+    const created: Candidate = {
+      field: "created",
+      value: "2026-11-21",
+      passed: false,
+      confidence: 0.5,
+    };
+    await applyCandidates(fixture.ctx, 1, [type, created]);
+    await approveReview(fixture.ctx, 1);
+    await applyCandidates(fixture.ctx, 1, [
+      type,
+      { ...created, value: "2026-11-02", passed: true },
+    ]);
+    expect(fixture.docs.get(1)?.created).toBe("2026-11-21");
+    expect(staged()).toMatchObject([{ field_name: "created" }]);
+  });
+  it("recognises its own write after the answer of Paperless was lost", async () => {
+    fixture = new Fixture();
+    let lost = false;
+    fixture.fail = (_url, init) => {
+      if (init.method === "PATCH") lost = true;
+      else if (lost) return new Response("{}", { status: 503 });
+    };
+    await expect(applyCandidates(fixture.ctx, 1, [type, correspondent])).rejects.toThrow("503");
+    fixture.fail = undefined;
+    await applyCandidates(fixture.ctx, 1, [type, correspondent]);
+    const rows = fixture.db.prepare("SELECT status,verified_at FROM changes").all() as Change[];
+    expect(rows.map((row) => row.status)).toEqual(["applied", "applied"]);
+    expect(rows.every((row) => row.verified_at)).toBe(true);
+    // A later run may therefore still correct the value.
+    await applyCandidates(fixture.ctx, 1, [type, { ...correspondent, value: 5 }]);
+    expect(fixture.docs.get(1)?.correspondent).toBe(5);
+  });
   it("sets a storage path and never proposes to clear an existing value", async () => {
     fixture = new Fixture();
     await applyCandidates(fixture.ctx, 1, [
