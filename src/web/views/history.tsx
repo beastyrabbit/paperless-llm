@@ -226,12 +226,10 @@ export function HistoryPage({ data, notice }: { data: HistoryData; notice?: stri
               ))}
             </div>
           </fieldset>
-          <div class="filter filter-grow">
-            <label class="label" for="f-q">
-              Titel, Absender oder Nummer
-            </label>
-            <input type="search" id="f-q" name="q" value={filter.query} />
-          </div>
+          <label class="filter filter-grow">
+            <span class="label">Titel, Absender oder Nummer</span>
+            <input type="search" name="q" value={filter.query} />
+          </label>
           <button class="btn" type="submit">
             Filtern
           </button>

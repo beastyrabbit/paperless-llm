@@ -33,6 +33,7 @@ export function fieldName(field: string) {
 export function valueText(value: unknown, field: string, kind?: OpenKind): string {
   if (value === null || value === undefined || value === "") return "kein Wert";
   if (typeof value === "boolean") return value ? "ja" : "nein";
+  if (typeof value === "object") return JSON.stringify(value);
   if (field === "created" || kind === "date") return dateText(String(value), false);
   if (kind === "monetary") {
     // Paperless may put the currency in front of the amount.
@@ -44,7 +45,7 @@ export function valueText(value: unknown, field: string, kind?: OpenKind): strin
     });
   }
   if (kind === "float") return Number(value).toLocaleString("de-DE", { maximumFractionDigits: 20 });
-  return typeof value === "object" ? JSON.stringify(value) : String(value);
+  return String(value);
 }
 
 interface Checks {
@@ -153,8 +154,7 @@ const services: Record<string, string> = {
   Paperless: "Paperless",
 };
 /** Known technical messages in plain words. Unknown ones are shown as they are. */
-export function explain(message: string | null): { title: string; text: string } {
-  const raw = message ?? "";
+export function explain(raw: string): { title: string; text: string } {
   const http = /^(\w+): HTTP (\d+)$/.exec(raw);
   const service = services[/^(\w+):/.exec(raw)?.[1] ?? ""];
   if (http && service && ["401", "402", "403"].includes(http[2] ?? ""))

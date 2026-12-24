@@ -31,7 +31,7 @@ export function Services({ services, full }: { services: ServiceState[]; full?: 
     return key ? (
       <>
         <span class="redacted" aria-hidden="true" />
-        gesetzt
+        <span>gesetzt</span>
       </>
     ) : (
       "fehlt"
@@ -40,7 +40,9 @@ export function Services({ services, full }: { services: ServiceState[]; full?: 
   return (
     <Ledger headings={headings}>
       {services.map((service) => {
-        const details: Child[] = full ? [<code>{service.model}</code>, secret(service)] : [];
+        const details: Child[] = full
+          ? [<code key="model">{service.model}</code>, secret(service)]
+          : [];
         return (
           <tr key={service.name}>
             <td class="cell-main">
@@ -48,7 +50,7 @@ export function Services({ services, full }: { services: ServiceState[]; full?: 
             </td>
             <Cells
               headings={headings}
-              of={[service.task, ...details, <Health health={service.health} />]}
+              of={[service.task, ...details, <Health key="health" health={service.health} />]}
             />
           </tr>
         );
@@ -73,7 +75,9 @@ function filledBy(config: Config, field: Entity) {
   if (config.fields[name]?.ignore) return "bleibt dir überlassen";
   if (data_type === "documentlink")
     return config.documentLinks.fields[name] ? "Verknüpfungslauf" : "wird nicht gefüllt";
-  return openKinds.some((kind) => kind === data_type) ? "Lesemodell" : "Auswahlmodell";
+  return (openKinds as readonly (string | undefined)[]).includes(data_type)
+    ? "Lesemodell"
+    : "Auswahlmodell";
 }
 const fieldHeadings = ["Feld", "Art in Paperless", "Gefüllt durch", "Gilt für"];
 function Fields({ config, catalog }: { config: Config; catalog: Catalog }) {
@@ -138,7 +142,7 @@ export function SettingsPage({
         <Facts
           className="infoblock"
           of={[
-            ["Konfiguration", <code>{shell.configHash.slice(0, 12)}</code>],
+            ["Konfiguration", <code key="hash">{shell.configHash.slice(0, 12)}</code>],
             [
               "Paperless abgefragt",
               config.polling.enabled

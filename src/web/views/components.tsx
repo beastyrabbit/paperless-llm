@@ -85,7 +85,7 @@ export function Alert({
   kind?: "error" | "warn" | "ok";
 }) {
   return (
-    <div class={`alert alert-${kind} alert-page`} role={kind === "error" ? "alert" : "status"}>
+    <div class={`alert alert-${kind} alert-page`} role={kind === "error" ? "alert" : undefined}>
       <b>{title}</b>
       <p>{children}</p>
     </div>

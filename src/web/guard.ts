@@ -1,7 +1,7 @@
 import type { Context as HttpContext, Next } from "hono";
 import type { Config } from "../config/index.js";
 
-const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 /** Protects against DNS rebinding: only known host names may address the service. */
 function hostAllowed(host: string, config: Config["server"]) {
@@ -14,7 +14,7 @@ function hostAllowed(host: string, config: Config["server"]) {
     return false;
   }
   const allowed = config.allowedHosts.map((entry) => entry.toLowerCase());
-  if (!allowed.length) return LOOPBACK.includes(hostname);
+  if (!allowed.length) return LOOPBACK.has(hostname);
   return allowed.includes(host.toLowerCase()) || allowed.includes(hostname);
 }
 function originOf(c: HttpContext): string | undefined {

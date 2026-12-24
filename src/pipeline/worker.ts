@@ -24,9 +24,10 @@ export function claim(ctx: Context, owner: string): Job | undefined {
   return ctx.db
     .transaction(() => {
       const old = `idempotency_key LIKE '${BACKFILL}%'`;
+      const allowed = backfillMayRun(ctx) ? "" : `AND NOT ${old}`;
       const job = ctx.db
         .prepare(
-          `SELECT * FROM jobs WHERE stage='metadata' AND state IN ('queued','retry_wait') AND (next_attempt_at IS NULL OR next_attempt_at<=?) ${backfillMayRun(ctx) ? "" : `AND NOT ${old}`} ORDER BY ${old},created_at LIMIT 1`,
+          `SELECT * FROM jobs WHERE stage='metadata' AND state IN ('queued','retry_wait') AND (next_attempt_at IS NULL OR next_attempt_at<=?) ${allowed} ORDER BY ${old},created_at LIMIT 1`,
         )
         .get(now()) as Job | undefined;
       if (!job) return;

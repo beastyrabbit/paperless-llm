@@ -48,14 +48,15 @@ export function isOwner(ctx: Context, name: string) {
   const wanted = normalize(name);
   return ctx.config.owner.names.some((owner) => normalize(owner) === wanted);
 }
+function senderQuestion(owners: string[]) {
+  const recipient = owners.length ? ` The recipient is usually ${owners.join(" or ")}.` : "";
+  return `Who issued or sent this document? Pick the sender, for example the company in the letterhead. The recipient is never the answer.${recipient} Prefer the unclear option over guessing.`;
+}
 function namedQuestion(ctx: Context, doc: PaperlessDocument, kind: NamedKind, entities: Entity[]) {
-  const owners = ctx.config.owner.names;
   const instructions =
     kind === "document_type"
       ? "What type of document is this? Prefer the unclear option over guessing."
-      : "Who issued or sent this document? Pick the sender, for example the company in the letterhead. The recipient is never the answer." +
-        (owners.length ? ` The recipient is usually ${owners.join(" or ")}.` : "") +
-        " Prefer the unclear option over guessing.";
+      : senderQuestion(ctx.config.owner.names);
   const threshold =
     ctx.config.decision.thresholds[kind === "document_type" ? "documentType" : "correspondent"];
   return {
