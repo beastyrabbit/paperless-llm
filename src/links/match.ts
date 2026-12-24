@@ -23,68 +23,92 @@ export interface LinkMatches {
 const chunks = (value: string) => value.toUpperCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 const pause = () => new Promise<void>((resolve) => setImmediate(resolve));
 
+/** One reference number and the documents that carry it in a match field. */
+interface Reference {
+  label: string;
+  parts: string[];
+  owners: Set<number>;
+}
+type Mentions = Map<string, Map<number, string>>;
+
+function collectReferences(
+  documents: PaperlessDocument[],
+  matchFieldIds: number[],
+  minLength: number,
+) {
+  const references = new Map<string, Reference>();
+  for (const doc of documents)
+    for (const { field, value } of doc.custom_fields) {
+      if (!matchFieldIds.includes(field) || value === null || value === undefined) continue;
+      const parts = chunks(String(value));
+      const key = parts.join("");
+      if (key.length < minLength || !/\d/.test(key)) continue;
+      const entry = references.get(key) ?? { label: String(value), parts, owners: new Set() };
+      entry.owners.add(doc.id);
+      references.set(key, entry);
+    }
+  return references;
+}
+/** Finds the line of every document that repeats one of the numbers. */
+async function findMentions(documents: PaperlessDocument[], references: Map<string, Reference>) {
+  // Index the numbers by one chunk, so a document is only searched for numbers it can contain.
+  const byChunk = new Map<string, [string, Reference][]>();
+  for (const reference of references)
+    for (const chunk of printedChunks(reference[1].parts))
+      byChunk.set(chunk, [...(byChunk.get(chunk) ?? []), reference]);
+  const mentions: Mentions = new Map();
+  for (const [index, doc] of documents.entries()) {
+    // Yield between documents: the web server and the metadata worker share this process.
+    if (index % 20 === 0) await pause();
+    const candidates = [...new Set(chunks(doc.content))].flatMap((part) => byChunk.get(part) ?? []);
+    for (const [key, { parts }] of candidates) {
+      const quote = findQuote(doc.content, parts);
+      if (quote === null) continue;
+      mentions.set(key, (mentions.get(key) ?? new Map<number, string>()).set(doc.id, quote));
+    }
+  }
+  return mentions;
+}
+/** Every document that has the number, paired with every document that owns it. */
+function pairUp({ owners }: Reference, members: Set<number>): [doc: number, target: number][] {
+  return [...owners].flatMap((target) =>
+    [...members]
+      // Two owners of the same number form one pair, not two.
+      .filter((doc) => doc !== target && !(owners.has(doc) && doc < target))
+      .map((doc): [number, number] => [doc, target]),
+  );
+}
+
 /** Finds documents that share a reference number. Reads only text, never calls a provider. */
 export async function matchLinks(
   documents: PaperlessDocument[],
   matchFieldIds: number[],
   rule: LinkRule,
 ): Promise<LinkMatches> {
-  const owners = new Map<string, { label: string; chunks: string[]; docs: Set<number> }>();
-  for (const doc of documents)
-    for (const { field, value } of doc.custom_fields) {
-      if (!matchFieldIds.includes(field) || value === null || value === undefined) continue;
-      const parts = chunks(String(value));
-      const key = parts.join("");
-      if (key.length < rule.minLength || !/\d/.test(key)) continue;
-      const entry = owners.get(key) ?? { label: String(value), chunks: parts, docs: new Set() };
-      entry.docs.add(doc.id);
-      owners.set(key, entry);
-    }
-  // Index the numbers by one chunk, so a document is only searched for numbers it can contain.
-  const byChunk = new Map<string, string[]>();
-  for (const [key, entry] of owners) {
-    for (const chunk of printedChunks(entry.chunks))
-      byChunk.set(chunk, [...(byChunk.get(chunk) ?? []), key]);
-  }
-  const mentions = new Map<string, Map<number, string>>();
-  for (const [index, doc] of documents.entries()) {
-    // Yield between documents: the web server and the metadata worker share this process.
-    if (index % 20 === 0) await pause();
-    for (const chunk of new Set(chunks(doc.content)))
-      for (const key of byChunk.get(chunk) ?? []) {
-        const quote = findQuote(doc.content, owners.get(key)?.chunks ?? []);
-        if (quote === null) continue;
-        const found = mentions.get(key) ?? new Map<number, string>();
-        found.set(doc.id, quote);
-        mentions.set(key, found);
-      }
-  }
+  const references = collectReferences(documents, matchFieldIds, rule.minLength);
+  const mentions = await findMentions(documents, references);
   const correspondents = new Map(documents.map((doc) => [doc.id, doc.correspondent]));
   const pairs = new Map<string, LinkPair>();
   let tooCommon = 0;
-  for (const [key, entry] of owners) {
-    const found = mentions.get(key) ?? new Map<number, string>();
-    const members = new Set([...entry.docs, ...found.keys()]);
-    if (members.size < 2) continue;
+  for (const [key, reference] of references) {
+    const found = mentions.get(key);
+    const members = new Set([...reference.owners, ...(found?.keys() ?? [])]);
     if (members.size > rule.maxGroupSize) {
       tooCommon++;
       continue;
     }
-    for (const target of entry.docs)
-      for (const doc of members) {
-        // Two owners of the same number form one pair, not two.
-        if (doc === target || (entry.docs.has(doc) && doc < target)) continue;
-        const pairKey = [doc, target].sort((a, b) => a - b).join(":");
-        const correspondent = correspondents.get(doc);
-        if (pairs.has(pairKey)) continue;
-        pairs.set(pairKey, {
-          doc,
-          target,
-          identifier: entry.label,
-          quote: found.get(doc) ?? null,
-          certain: correspondent != null && correspondent === correspondents.get(target),
-        });
-      }
+    for (const [doc, target] of pairUp(reference, members)) {
+      const pairKey = [doc, target].sort((a, b) => a - b).join(":");
+      if (pairs.has(pairKey)) continue;
+      const correspondent = correspondents.get(doc);
+      pairs.set(pairKey, {
+        doc,
+        target,
+        identifier: reference.label,
+        quote: found?.get(doc) ?? null,
+        certain: correspondent != null && correspondent === correspondents.get(target),
+      });
+    }
   }
   return { pairs: [...pairs.values()], tooCommon };
 }
@@ -105,10 +129,8 @@ function printedChunks(parts: string[]): Set<string> {
 }
 function findQuote(text: string, parts: string[]): string | null {
   if (!parts.length) return null;
-  const match = new RegExp(
-    `(?<![\\p{L}\\p{N}])${parts.join("[\\s./_-]{0,3}")}(?![\\p{L}\\p{N}])`,
-    "iu",
-  ).exec(text);
+  const number = parts.join(String.raw`[\s./_-]{0,3}`);
+  const match = new RegExp(String.raw`(?<![\p{L}\p{N}])${number}(?![\p{L}\p{N}])`, "iu").exec(text);
   if (!match) return null;
   const start = text.lastIndexOf("\n", match.index) + 1;
   const end = text.indexOf("\n", match.index + match[0].length);

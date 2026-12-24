@@ -1,9 +1,9 @@
 import { type Change, enqueue, getJob, type Job, recordChange, updateJob } from "../db/store.js";
-import type { PaperlessDocument } from "../paperless/client.js";
+import type { Catalog, PaperlessDocument } from "../paperless/client.js";
 import { applyChanges } from "../pipeline/apply.js";
 import type { Context } from "../pipeline/context.js";
 import { id, json, now } from "../util.js";
-import { type LinkPair, matchLinks } from "./match.js";
+import { type LinkPair, type LinkRule, matchLinks } from "./match.js";
 
 export interface LinkReport {
   documents: number;
@@ -17,121 +17,140 @@ const linkIds = (doc: PaperlessDocument, fieldId: number) => {
   return Array.isArray(value) ? (value as number[]) : [];
 };
 
-/** Adds missing document links. It never removes one and never repeats a past decision. */
-export async function linkDocuments(ctx: Context, dryRun = false): Promise<LinkReport> {
-  const report: LinkReport = { documents: 0, linked: 0, held: 0, tooCommon: 0 };
-  const catalog = await ctx.paperless.catalog();
+interface Rule {
+  name: string;
+  rule: LinkRule;
+  linkField: number;
+  matchFields: number[];
+}
+function resolveRules(ctx: Context, catalog: Catalog): Rule[] {
   const fieldId = (name: string, type?: string) => {
     const field = catalog.custom_fields.find((entry) => entry.name === name);
     if (!field) throw new Error(`Custom field not found: ${name}`);
     if (type && field.data_type !== type) throw new Error(`${name} is not a ${type} field`);
     return field.id;
   };
-  const rules = Object.entries(ctx.config.documentLinks.fields).map(([name, rule]) => ({
+  return Object.entries(ctx.config.documentLinks.fields).map(([name, rule]) => ({
     name,
     rule,
     linkField: fieldId(name, "documentlink"),
     matchFields: rule.matchFields.map((field) => fieldId(field)),
   }));
-  const requested = catalog.tags.find((tag) => tag.name === ctx.config.tags.requested)?.id;
-  const review = catalog.tags.find((tag) => tag.name === ctx.config.tags.review);
-  const documents = await ctx.paperless.listDocuments();
-  report.documents = documents.length;
-  const byId = new Map(documents.map((doc) => [doc.id, doc]));
-  // The metadata worker owns these documents right now. The next run picks them up.
-  const busy = new Set(
-    (
-      ctx.db
-        .prepare(
-          "SELECT DISTINCT doc_id FROM jobs WHERE stage='metadata' AND state IN ('queued','running','retry_wait')",
-        )
-        .all() as { doc_id: number }[]
-    ).map((row) => row.doc_id),
+}
+/** The metadata worker owns these documents right now. The next run picks them up. */
+function busyDocuments(ctx: Context, documents: PaperlessDocument[], requested?: number) {
+  const active = ctx.db
+    .prepare(
+      "SELECT DISTINCT doc_id FROM jobs WHERE stage='metadata' AND state IN ('queued','running','retry_wait')",
+    )
+    .all() as { doc_id: number }[];
+  const tagged = documents.filter(
+    ({ tags }) => requested !== undefined && tags.includes(requested),
   );
-  for (const doc of documents)
-    if (requested !== undefined && doc.tags.includes(requested)) busy.add(doc.id);
+  return new Set([...active.map(({ doc_id }) => doc_id), ...tagged.map((doc) => doc.id)]);
+}
+/** Groups the pairs that are neither linked nor decided yet by the document that gets the link. */
+function openPairs(
+  ctx: Context,
+  { name, linkField }: Rule,
+  pairs: LinkPair[],
+  free: Map<number, PaperlessDocument>,
+) {
+  // Covers rejected links and links that someone removed after this job had added them.
   const decided = ctx.db.prepare(
     "SELECT 1 FROM changes WHERE (doc_id=? AND field_name=?) OR (doc_id=? AND field_name=?)",
   );
-  const heldDocuments = new Set<number>();
-  if (!dryRun) report.linked += await resumeLinks(ctx, byId, busy);
-  for (const { name, rule, linkField, matchFields } of rules) {
-    const matches = await matchLinks(documents, matchFields, rule);
+  const field = (other: number) => `link:${name}:${other}`;
+  const isOpen = (pair: LinkPair) => {
+    const doc = free.get(pair.doc);
+    const target = free.get(pair.target);
+    if (!doc || !target) return false;
+    const linked =
+      linkIds(doc, linkField).includes(target.id) || linkIds(target, linkField).includes(doc.id);
+    return !linked && !decided.get(doc.id, field(target.id), target.id, field(doc.id));
+  };
+  return Map.groupBy(pairs.filter(isOpen), ({ doc }) => doc);
+}
+function recordLink(ctx: Context, { name, linkField }: Rule, pair: LinkPair, title?: string) {
+  const changeId = recordChange(ctx.db, {
+    docId: pair.doc,
+    field: `link:${name}:${pair.target}`,
+    original: false,
+    proposed: true,
+    evidence: pair.quote,
+    confidence: pair.certain ? 1 : 0,
+    checks: {
+      customFieldId: linkField,
+      linkTarget: pair.target,
+      displayValue: `${title || "Document"} (No. ${pair.target})`,
+      grounded: true,
+      candidatePassed: pair.certain,
+      reason: pair.certain
+        ? `Same correspondent and number ${pair.identifier}`
+        : `Same number ${pair.identifier}, but not the same known correspondent`,
+    },
+  });
+  return ctx.db.prepare("SELECT * FROM changes WHERE id=?").get(changeId) as Change;
+}
+
+/** Adds missing document links. It never removes one and never repeats a past decision. */
+export async function linkDocuments(ctx: Context, dryRun = false): Promise<LinkReport> {
+  const catalog = await ctx.paperless.catalog();
+  const rules = resolveRules(ctx, catalog);
+  const tagNamed = (name: string) => catalog.tags.find((tag) => tag.name === name);
+  const documents = await ctx.paperless.listDocuments();
+  const report: LinkReport = { documents: documents.length, linked: 0, held: 0, tooCommon: 0 };
+  const busy = busyDocuments(ctx, documents, tagNamed(ctx.config.tags.requested)?.id);
+  const free = new Map(documents.filter(({ id }) => !busy.has(id)).map((doc) => [doc.id, doc]));
+  const held = new Set<number>();
+  if (!dryRun) report.linked += await resumeLinks(ctx, free);
+  for (const rule of rules) {
+    const matches = await matchLinks(documents, rule.matchFields, rule.rule);
     report.tooCommon += matches.tooCommon;
-    const pending = new Map<number, LinkPair[]>();
-    for (const pair of matches.pairs) {
-      const doc = byId.get(pair.doc);
-      const target = byId.get(pair.target);
-      if (!doc || !target || busy.has(doc.id) || busy.has(target.id)) continue;
-      if (
-        linkIds(doc, linkField).includes(target.id) ||
-        linkIds(target, linkField).includes(doc.id)
-      )
-        continue;
-      const field = (other: number) => `link:${name}:${other}`;
-      // Covers rejected links and links that someone removed after this job had added them.
-      if (decided.get(doc.id, field(target.id), target.id, field(doc.id))) continue;
-      if (dryRun) report[pair.certain ? "linked" : "held"]++;
-      else pending.set(doc.id, [...(pending.get(doc.id) ?? []), pair]);
-    }
     // One document at a time, so an outage leaves the others for the next run.
-    for (const [docId, pairs] of pending) {
-      const accepted: Change[] = [];
-      for (const pair of pairs) {
-        const changeId = recordChange(ctx.db, {
-          docId,
-          field: `link:${name}:${pair.target}`,
-          original: false,
-          proposed: true,
-          evidence: pair.quote,
-          confidence: pair.certain ? 1 : 0,
-          checks: {
-            customFieldId: linkField,
-            linkTarget: pair.target,
-            displayValue: `${byId.get(pair.target)?.title || "Document"} (No. ${pair.target})`,
-            grounded: true,
-            candidatePassed: pair.certain,
-            reason: pair.certain
-              ? `Same correspondent and number ${pair.identifier}`
-              : `Same number ${pair.identifier}, but not the same known correspondent`,
-          },
-        });
-        if (pair.certain)
-          accepted.push(ctx.db.prepare("SELECT * FROM changes WHERE id=?").get(changeId) as Change);
-      }
-      const { applied } = accepted.length
-        ? await applyChanges(ctx, docId, accepted)
-        : { applied: 0 };
+    for (const [docId, pairs] of openPairs(ctx, rule, matches.pairs, free)) {
+      const certain = pairs.filter((pair) => pair.certain).length;
+      const applied = dryRun ? certain : await writeLinks(ctx, rule, pairs, free);
       report.linked += applied;
       report.held += pairs.length - applied;
-      if (applied < pairs.length) heldDocuments.add(docId);
+      if (applied < pairs.length) held.add(docId);
     }
   }
-  if (heldDocuments.size) {
-    const tag = review ?? (await ctx.paperless.createEntity("tag", ctx.config.tags.review));
+  if (held.size && !dryRun) {
+    const name = ctx.config.tags.review;
+    const tag = tagNamed(name) ?? (await ctx.paperless.createEntity("tag", name));
     // Add only. A request tag set in the meantime must survive this job.
-    for (const docId of heldDocuments) await ctx.paperless.modifyTags(docId, [tag.id], []);
+    for (const docId of held) await ctx.paperless.modifyTags(docId, [tag.id], []);
   }
   return report;
 }
+/** Records all pairs of one document, writes the certain ones and returns how many it wrote. */
+async function writeLinks(
+  ctx: Context,
+  rule: Rule,
+  pairs: LinkPair[],
+  free: Map<number, PaperlessDocument>,
+) {
+  const changes = pairs.map((pair) => recordLink(ctx, rule, pair, free.get(pair.target)?.title));
+  const certain = changes.filter((_, index) => pairs[index]?.certain);
+  const [first] = certain;
+  return first ? (await applyChanges(ctx, Number(first.doc_id), certain)).applied : 0;
+}
 
 /** Finishes certain links that a failed run had recorded but not confirmed. */
-async function resumeLinks(
-  ctx: Context,
-  byId: Map<number, PaperlessDocument>,
-  busy: Set<number>,
-): Promise<number> {
-  const unfinished = new Map<number, Change[]>();
-  for (const change of ctx.db
+async function resumeLinks(ctx: Context, free: Map<number, PaperlessDocument>): Promise<number> {
+  const recorded = ctx.db
     .prepare(
       "SELECT * FROM changes WHERE field_name LIKE 'link:%' AND status IN ('staged','failed') AND json_extract(check_results_json,'$.candidatePassed')=1 ORDER BY rowid",
     )
-    .all() as Change[]) {
-    const docId = Number(change.doc_id);
-    const target = Number(change.field_name.split(":").at(-1));
-    if (!byId.has(docId) || !byId.has(target) || busy.has(docId) || busy.has(target)) continue;
-    unfinished.set(docId, [...(unfinished.get(docId) ?? []), change]);
-  }
+    .all() as Change[];
+  const unfinished = Map.groupBy(
+    recorded.filter(
+      ({ doc_id, field_name }) =>
+        free.has(Number(doc_id)) && free.has(Number(field_name.split(":").at(-1))),
+    ),
+    ({ doc_id }) => Number(doc_id),
+  );
   let linked = 0;
   for (const [docId, changes] of unfinished)
     linked += (await applyChanges(ctx, docId, changes)).applied;
