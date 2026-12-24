@@ -229,6 +229,21 @@ function stage(ctx: Context, doc: PaperlessDocument, field: Candidate, conflict:
     });
   return ctx.db.prepare("SELECT * FROM changes WHERE id=?").get(changeId) as Change;
 }
+/** Records one candidate. Nothing is returned if there is nothing to write or to decide. */
+function consider(ctx: Context, doc: PaperlessDocument, field: Candidate) {
+  const same = equal(fieldValue(doc, field.field, field.checks), field.value);
+  // An open choice has no value yet, but a person still has to make it.
+  const undecided = !field.passed && field.value === null;
+  if (same && !undecided) {
+    if (field.passed) confirmLandedWrite(ctx, doc.id, field);
+    return;
+  }
+  const conflict = humanOwned(ctx, doc, field);
+  // Someone has set the type or sender by now, so the document needs no new name.
+  if (conflict && field.newEntity) return;
+  const change = stage(ctx, doc, field, conflict);
+  return { change, ready: field.passed && !field.newEntity && !conflict };
+}
 /**
  * Writes what is safe and leaves the rest for review. `asked` names every field this step looked
  * at: what an earlier run left for review there is replaced, so values cannot contradict.
@@ -240,26 +255,12 @@ export async function applyCandidates(
   asked: string[] = fields.map(({ field }) => field),
 ) {
   const doc = await ctx.paperless.getDocument(docId);
-  const ready: Change[] = [];
-  const kept = new Set<string>();
-  for (const field of fields) {
-    const same = equal(fieldValue(doc, field.field, field.checks), field.value);
-    // An open choice has no value yet, but a person still has to make it.
-    const undecided = !field.passed && field.value === null;
-    if (same && !undecided) {
-      if (field.passed) confirmLandedWrite(ctx, docId, field);
-      continue;
-    }
-    const conflict = humanOwned(ctx, doc, field);
-    // Someone has set the type or sender by now, so the document needs no new name.
-    if (conflict && field.newEntity) continue;
-    const change = stage(ctx, doc, field, conflict);
-    kept.add(change.id);
-    if (field.passed && !field.newEntity && !conflict) ready.push(change);
-  }
+  const recorded = fields.flatMap((field) => consider(ctx, doc, field) ?? []);
+  const kept = new Set(recorded.map(({ change }) => change.id));
   const reject = ctx.db.prepare("UPDATE changes SET status='rejected' WHERE id=?");
   for (const change of heldChanges(ctx, docId))
     if (asked.includes(change.field_name) && !kept.has(change.id)) reject.run(change.id);
+  const ready = recorded.filter((entry) => entry.ready).map(({ change }) => change);
   return applyChanges(ctx, docId, ready);
 }
 
