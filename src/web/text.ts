@@ -34,8 +34,15 @@ export function valueText(value: unknown, field: string, kind?: OpenKind): strin
   if (value === null || value === undefined || value === "") return "kein Wert";
   if (typeof value === "boolean") return value ? "ja" : "nein";
   if (field === "created" || kind === "date") return dateText(String(value), false);
-  if (kind === "monetary")
-    return Number(value).toLocaleString("de-DE", { style: "currency", currency: "EUR" });
+  if (kind === "monetary") {
+    // Paperless may put the currency in front of the amount.
+    const [, currency, amount] = /^([A-Z]{3})?(-?[\d.]+)$/.exec(String(value)) ?? [];
+    if (!amount) return String(value);
+    return Number(amount).toLocaleString("de-DE", {
+      style: "currency",
+      currency: currency ?? "EUR",
+    });
+  }
   if (kind === "float") return Number(value).toLocaleString("de-DE", { maximumFractionDigits: 20 });
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
@@ -62,14 +69,43 @@ const reasons: Record<string, string> = {
   "Unknown entry": "Die Prüfung nannte einen Eintrag, den es nicht gibt. Bitte wähle selbst.",
   "No answer": "Die Prüfung gab keine Antwort. Bitte wähle selbst.",
 };
+const namedReasons: [RegExp, (name: string) => string][] = [
+  [
+    /^You decided this for (.+)$/,
+    (name) =>
+      `Für „${name}“ hast du schon einmal diesen Eintrag gewählt. Die Textstelle ließ sich aber nicht bestätigen.`,
+  ],
+  [
+    /^The document says (.+)$/,
+    (name) => `Im Dokument steht „${name}“. Der Eintrag in Paperless heißt etwas anders.`,
+  ],
+  [
+    /^You rejected the name (.+) before$/,
+    (name) => `Den Namen „${name}“ hast du schon einmal abgelehnt. Bitte wähle selbst.`,
+  ],
+];
+export const technical = (message: string | null) =>
+  message ? `Technische Meldung: ${message}` : "ohne nähere Angabe";
+function reasonText(reason: string) {
+  for (const [pattern, text] of namedReasons) {
+    const name = pattern.exec(reason)?.[1];
+    if (name) return text(name);
+  }
+  return reasons[reason] ?? technical(reason);
+}
 /** One sentence that says why a value was not written. */
 export function whyHeld(change: Change): string {
   const checks = parseJson<Checks>(change.check_results_json, {});
   if (change.status === "failed")
     return "Paperless hat das Schreiben nicht bestätigt. Sieh dir das Dokument an, bevor du entscheidest.";
+  if (
+    checks.humanConflict &&
+    ["null", "false", '""'].includes(change.original_value_json ?? "null")
+  )
+    return "Der Dienst hatte das schon einmal eingetragen, und in Paperless wurde es wieder entfernt.";
   if (checks.humanConflict)
     return "In Paperless steht schon ein anderer Wert. Den überschreibt der Dienst nie von selbst.";
-  if (checks.reason) return reasons[checks.reason] ?? checks.reason;
+  if (checks.reason) return reasonText(checks.reason);
   if (checks.typeValid === false) return "Der Wert passt nicht zur Art des Feldes.";
   if (checks.grounded === false) return "Die Textstelle steht so nicht im Dokument.";
   if (checks.valueInQuote === false) return "Der Wert steht nicht in der genannten Textstelle.";
@@ -112,7 +148,7 @@ export function sourceText(change: Change): string {
 }
 
 const services: Record<string, string> = {
-  Jev: "Das Auswahlmodell",
+  Decision: "Das Auswahlmodell",
   LLM: "Das Lesemodell",
   Paperless: "Paperless",
 };
@@ -134,13 +170,13 @@ export function explain(message: string | null): { title: string; text: string }
   const found = messages.find(([pattern]) => pattern.test(raw));
   return found
     ? { title: found[1], text: found[2] }
-    : { title: "Die Verarbeitung ist gescheitert", text: raw };
+    : { title: "Die Verarbeitung ist gescheitert", text: technical(raw) };
 }
 const messages: [RegExp, string, string][] = [
   [
     /found no text|OCR blank/,
     "Mistral hat gelesen, aber keine Schrift gefunden",
-    "Vermutlich eine leere Seite oder ein Foto. Sieh dir den Scan an und entscheide.",
+    "Vermutlich eine leere Seite oder ein Foto. Sieh dir den Scan an. Ohne Text gilt das Dokument als fertig, seine Felder bleiben leer.",
   ],
   [
     /budget is used up/,

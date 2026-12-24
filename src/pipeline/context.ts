@@ -2,7 +2,7 @@ import type { Config, Secrets } from "../config/index.js";
 import type { DB } from "../db/db.js";
 import type { EntityKind } from "../db/store.js";
 import type { Catalog, PaperlessClient } from "../paperless/client.js";
-import type { JevClient } from "../providers/jev.js";
+import type { DecisionClient } from "../providers/decisions.js";
 import type { LlmClient } from "../providers/llm.js";
 
 export interface Context {
@@ -11,7 +11,7 @@ export interface Context {
   configHash: string;
   secrets?: Secrets;
   paperless: PaperlessClient;
-  jev: JevClient;
+  decisions: DecisionClient;
   llm: LlmClient;
 }
 export interface Candidate {

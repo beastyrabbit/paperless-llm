@@ -68,6 +68,16 @@ describe("writing", () => {
     expect(doc).toMatchObject({ title: "Mein Titel", correspondent: 42 });
     expect(held()).toHaveLength(2);
   });
+  it("does not bring back what a person removed", async () => {
+    const doc = setup();
+    const tag = { field: "tag:finance", value: true, passed: true, checks: { tagId: 20 } };
+    await applyCandidates(fixture.ctx, 1, [total("5.00"), tag]);
+    doc.custom_fields = [];
+    doc.tags = [99];
+    await applyCandidates(fixture.ctx, 1, [total("5.00"), tag]);
+    expect(doc).toMatchObject({ custom_fields: [], tags: [99] });
+    expect(held().map(({ field_name }) => field_name)).toEqual(["custom:total", "tag:finance"]);
+  });
   it("replaces the file name as title and the import day as date", async () => {
     const doc = setup({ title: "Scan 2026.11", original_file_name: "Scan 2026.11.pdf" });
     const title = { field: "title", value: "Rechnung", passed: true };
@@ -98,6 +108,10 @@ describe("writing", () => {
     fixture.fail = (_url, init) => (init.method === "PATCH" ? respond(document()) : undefined);
     expect((await applyCandidates(fixture.ctx, 1, [type])).conflicts).toHaveLength(1);
     expect(held()).toMatchObject([{ status: "failed" }]);
+    fixture.fail = undefined;
+    expect((await approveReview(fixture.ctx, 1)).applied).toBe(1);
+    expect(fixture.docs.get(1)?.document_type).toBe(2);
+    await applyCandidates(fixture.ctx, 1, [total("5.00", false)]);
     await rejectReview(fixture.ctx, 1);
     expect(held()).toEqual([]);
   });
@@ -145,6 +159,20 @@ describe("review", () => {
     await approveReview(fixture.ctx, 1, [held()[0]?.id ?? ""]);
     expect(doc).toMatchObject({ custom_fields: [{ field: 101, value: "5.00" }], tags: [99] });
   });
+  it("brings a held value up to date when a later run finds it again", async () => {
+    const doc = setup();
+    await applyCandidates(fixture.ctx, 1, [total("5.00", false)]);
+    doc.custom_fields = [{ field: 101, value: "7.00" }];
+    await applyCandidates(fixture.ctx, 1, [total("5.00", false)]);
+    expect(held()).toHaveLength(1);
+    expect((await approveReview(fixture.ctx, 1)).conflicts).toEqual([]);
+    expect(doc.custom_fields).toEqual([{ field: 101, value: "5.00" }]);
+    // What was unsure before is written once it is certain.
+    fixture.docs.set(2, document(2));
+    await applyCandidates(fixture.ctx, 2, [total("5.00", false)]);
+    await applyCandidates(fixture.ctx, 2, [total("5.00")]);
+    expect(held(2)).toEqual([]);
+  });
   it("cannot approve a value that does not fit the field", async () => {
     setup();
     const wrong = { ...total("viel", false), checks: { customFieldId: 101, typeValid: false } };
@@ -176,6 +204,14 @@ describe("new names", () => {
     await rejectProposal(fixture.ctx, proposal().id);
     expect(held(2)).toEqual([]);
     expect(fixture.docs.get(2)?.correspondent).toBeNull();
+  });
+  it("continues with the other documents when one of them was deleted", async () => {
+    setup();
+    for (const id of [2, 3]) fixture.docs.set(id, document(id));
+    for (const id of [1, 2, 3]) await applyCandidates(fixture.ctx, id, [newSender("Neue Firma")]);
+    fixture.docs.delete(2);
+    await acceptProposal(fixture.ctx, proposal().id);
+    for (const id of [1, 3]) expect(fixture.docs.get(id)?.correspondent).toBeGreaterThan(0);
   });
   it("does not overwrite a sender that was set while the proposal waited", async () => {
     const doc = setup();

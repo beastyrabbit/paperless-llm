@@ -16,6 +16,8 @@ provider calls. The service distinguishes two kinds of problems:
   `ai:failed` and is listed at the top of `/verlauf`. "Jetzt versuchen" continues
   after the last finished step.
 
+Changing the configuration restarts unfinished documents from the first step.
+
 Keep the SQLite database on durable local storage. Losing it loses review and
 ownership history. Non-empty metadata then receives human-edit protection.
 
@@ -131,14 +133,19 @@ Mistral.
   now. Move descriptions and restrictions to `fields`.
 - `stagingMode: document` stops startup, because ignoring it would write fields that
   used to wait for review.
-- `ocr`, `stagingMode: dependency_aware`, `jev.shortlistLimit`,
-  `jev.thresholds.consolidation` and `polling.maxAttempts` are ignored with a startup
-  warning for one release. Remove them after the new version runs, not before: 1.0.0
-  requires `ocr`.
+- `jev` is replaced by `decision` and ignored with a startup warning. Its thresholds
+  do not carry over to another model. Set `DECISION_API_KEY` to an OpenRouter key. If it
+  is missing, `JEV_API_KEY` is still read.
+- `ocr`, `stagingMode: dependency_aware` and `polling.maxAttempts` are ignored with the
+  same warning for one release. Remove them after the new version runs, not before:
+  1.0.0 requires `ocr`.
+- The new version does not start while 1.0.0 still has documents waiting for OCR. Let
+  1.0.0 finish them first. Nothing is changed until then.
 - `MISTRAL_API_KEY` is no longer read. The key belongs to Paperless.
 
 The database migration deletes OCR state, aliases, merge proposals and catalog
-jobs. Metadata jobs, name proposals and verified field changes are kept. Version
+jobs, and open proposals for new tags. Metadata jobs, other name proposals and verified
+field changes are kept. Version
 1.0.0 cannot open the migrated database.
 
 ## Deployment

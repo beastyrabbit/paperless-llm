@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCommand } from "../src/cli.js";
-import { enqueue, getJob, type Job, type Proposal, updateJob } from "../src/db/store.js";
+import {
+  type Change,
+  enqueue,
+  getJob,
+  type Job,
+  type Proposal,
+  updateJob,
+} from "../src/db/store.js";
 import { applyCandidates, heldChanges } from "../src/pipeline/apply.js";
 import {
   countStandings,
@@ -11,6 +18,7 @@ import {
 } from "../src/pipeline/archive.js";
 import { claim, Worker } from "../src/pipeline/worker.js";
 import { createApp } from "../src/web/server.js";
+import { valueText, whyHeld } from "../src/web/text.js";
 import { document, Fixture, respond } from "./helpers.js";
 
 let fixture: Fixture;
@@ -190,6 +198,17 @@ describe("overview", () => {
     expect(html).toContain("1 Dokumente im Archiv");
   });
 });
+describe("texts", () => {
+  it("explains every reason in German", () => {
+    const held = (reason: string) =>
+      whyHeld({ check_results_json: JSON.stringify({ reason }) } as Change);
+    expect(held("You decided this for Muster AG")).toContain("„Muster AG“");
+    expect(held("The document says Muster")).toContain("Im Dokument steht „Muster“");
+    expect(held("You rejected the name Muster before")).toContain("abgelehnt");
+    expect(held("Something else")).toBe("Technische Meldung: Something else");
+    expect(valueText("EUR1234.56", "custom:total", "monetary")).toBe("1.234,56\u00a0€");
+  });
+});
 describe("review", () => {
   it("shows value, reason and passage, and preselects nothing", async () => {
     start();
@@ -238,7 +257,25 @@ describe("review", () => {
         [`wahl-${change?.id}`]: "uebernehmen",
         [`eintrag-${change?.id}`]: entry,
       });
+    const nothing = await save("");
+    expect(nothing.status).toBe(400);
+    expect(await nothing.text()).toContain("Wähle erst einen Eintrag");
     expect((await save("999")).status).toBe(502);
+    expect((await save("7")).status).toBe(303);
+    expect(doc().correspondent).toBe(7);
+  });
+  it("takes a picked entry as a decision even if the switch was left alone", async () => {
+    start();
+    fixture.catalog.correspondents.push({ id: 7, name: "Stadtwerke" });
+    await applyCandidates(fixture.ctx, 1, [sender(1)]);
+    const [change] = heldChanges(fixture.ctx, 1);
+    const save = (entry: string) =>
+      post("/pruefen/dokumente/1", {
+        [`wahl-${change?.id}`]: "offen",
+        [`eintrag-${change?.id}`]: entry,
+      });
+    // The proposed entry is preselected in the list, so it says nothing.
+    expect((await save("1")).status).toBe(400);
     expect((await save("7")).status).toBe(303);
     expect(doc().correspondent).toBe(7);
   });
@@ -291,6 +328,18 @@ describe("review", () => {
     expect(doc().custom_fields).toEqual([{ field: 200, value: [2] }]);
     expect((await post(url, { wahl: "nein" })).status).toBe(409);
   });
+  it("stays usable when a document was deleted, and forgets it later", async () => {
+    start();
+    fixture.docs.set(2, document(2));
+    for (const id of [1, 2]) await applyCandidates(fixture.ctx, id, [total()]);
+    fixture.docs.delete(2);
+    const { html } = await page("/pruefen");
+    expect(html).toContain("1.234,56");
+    expect(html).not.toContain("disabled");
+    await syncArchive(fixture.ctx);
+    expect(heldChanges(fixture.ctx, 2)).toEqual([]);
+    expect(heldChanges(fixture.ctx, 1)).toHaveLength(1);
+  });
   it("stays readable but locked while Paperless is unreachable", async () => {
     start();
     await applyCandidates(fixture.ctx, 1, [total()]);
@@ -334,7 +383,13 @@ describe("history", () => {
     expect((await post(`/verlauf/${job.id}/ohne-text`)).status).toBe(303);
     await worker.tick();
     expect(getJob(fixture.db, job.id)?.state).toBe("done");
+    expect(doc().tags).toEqual([99]);
+    expect(countStandings(fixture.ctx)).toMatchObject({ fertig: 1, offen: 0 });
     expect((await post(`/verlauf/${job.id}/ohne-text`)).status).toBe(409);
+    // Asking for the document again is a new request.
+    doc().tags = [99, 10];
+    await worker.tick();
+    expect(getJob(fixture.db, job.id)?.state).toBe("failed");
     expect((await post("/verlauf/nope/erneut")).status).toBe(400);
   });
 });
@@ -345,7 +400,7 @@ describe("settings", () => {
         config.fields.total = { documentTypes: ["Invoice"], ignore: false };
         config.fields.paid = { ignore: true };
       },
-      { paperlessToken: "never-show-this", jevApiKey: "never-show-this" },
+      { paperlessToken: "never-show-this", decisionApiKey: "never-show-this" },
     );
     const { html } = await page("/einstellungen");
     expect(html).toContain("mistral-ocr-latest");
@@ -364,7 +419,7 @@ describe("command line", () => {
     fixture.docs.set(2, document(2, { correspondent: 9, content: "[OCR blank]" }));
     expect(await runCommand(["calibrate"], fixture.ctx)).toMatchObject({
       documents: 1,
-      jevUsage: { calls: 1, inputTokens: 100, outputTokens: 10 },
+      usage: { calls: 1, inputTokens: 100, outputTokens: 10 },
       fields: { correspondent: { known: 1, sure: 1, right: 1, precision: 1 } },
     });
     expect(fixture.providerCalls("cloud.test")).toHaveLength(0);

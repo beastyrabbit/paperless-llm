@@ -35,9 +35,8 @@ import {
   runningJobs,
   shellData,
 } from "./model.js";
-import { Alert } from "./views/components.js";
 import { HistoryPage, isStanding } from "./views/history.js";
-import { Layout, type notices, type Page } from "./views/layout.js";
+import { ErrorPage, type notices, type Page } from "./views/layout.js";
 import { OverviewPage } from "./views/overview.js";
 import { ReviewPage } from "./views/review.js";
 import { type ServiceState, SettingsPage } from "./views/settings.js";
@@ -56,7 +55,7 @@ type Notice = Extract<keyof typeof notices, string>;
 type Action = (c: HttpContext) => Promise<[path: string, notice: Notice]>;
 
 function services(ctx: Context, secrets: Secrets): ServiceState[] {
-  const { jev, llm } = ctx.config;
+  const { decision, llm } = ctx.config;
   const trouble = ocrTrouble(ctx);
   const local = llm.defaultProvider === "local";
   const mistral = trouble && { ok: false, since: trouble.since };
@@ -77,9 +76,9 @@ function services(ctx: Context, secrets: Secrets): ServiceState[] {
     {
       name: "Auswahlmodell",
       task: "wählt Typ, Absender, Tags, Speicherpfad und Auswahlfelder",
-      model: jev.model,
-      key: Boolean(secrets.jevApiKey),
-      health: health.get("Jev"),
+      model: decision.model,
+      key: Boolean(secrets.decisionApiKey),
+      health: health.get("Decision"),
     },
     {
       name: "Lesemodell",
@@ -132,17 +131,8 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
   app.notFound((c) => c.text("Not found", 404));
   app.onError((error, c) => {
     const { status, message } = describe(error);
-    const page = pageOf(c.req.path);
-    return c.html(
-      `<!doctype html>${Layout({
-        title: "Nicht gespeichert",
-        active: page,
-        lede: "Es wurde nichts verworfen.",
-        shell: shellData(ctx),
-        children: Alert({ title: "Das ging nicht", children: message }),
-      })}`,
-      status,
-    );
+    const page = ErrorPage({ active: pageOf(c.req.path), shell: shellData(ctx), message });
+    return c.html(`<!doctype html>${page}`, status);
   });
   app.get("/health", (c) => {
     ctx.db.prepare("SELECT 1").get();
@@ -168,7 +158,7 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
     });
     const recent = findDocuments(ctx, { standing: "fertig", limit: 5 });
     const [active] = runningJobs(ctx);
-    const running = findDocuments(ctx, { query: String(active?.doc_id ?? "keins"), limit: 1 });
+    const running = active ? findDocuments(ctx, { id: active.doc_id, limit: 1 }) : [];
     return html(
       c,
       OverviewPage({
@@ -243,8 +233,18 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
     const docId = positiveId.parse(c.req.param("id"));
     const form = await c.req.formData();
     const held = heldChanges(ctx, docId);
+    const choiceFor = (change: Change) => {
+      const choice = form.get(`wahl-${change.id}`);
+      const picked = form.get(`eintrag-${change.id}`);
+      if (picked === null) return choice;
+      if (choice === "uebernehmen" && !picked)
+        throw new ActionError(400, "Wähle erst einen Eintrag aus der Liste.");
+      // Picking another entry than the proposed one is a decision by itself.
+      const other = picked !== "" && picked !== change.proposed_value_json;
+      return choice === "offen" && other ? "uebernehmen" : choice;
+    };
     const chosen = (choice: string) =>
-      held.filter(({ id }) => form.get(`wahl-${id}`) === choice).map(({ id }) => id);
+      held.filter((change) => choiceFor(change) === choice).map(({ id }) => id);
     const accepted = chosen("uebernehmen");
     const rejected = chosen("verwerfen");
     if (!accepted.length && !rejected.length)
@@ -265,7 +265,9 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
     const id = uuid.parse(c.req.param("id"));
     const choice = z.enum(["ja", "nein"]).parse((await c.req.formData()).get("wahl"));
     const change = ctx.db
-      .prepare("SELECT * FROM changes WHERE id=? AND status='staged' AND field_name LIKE 'link:%'")
+      .prepare(
+        "SELECT * FROM changes WHERE id=? AND status IN ('staged','failed') AND field_name LIKE 'link:%'",
+      )
       .get(id) as Change | undefined;
     if (!change) throw new ActionError(409, "Über dieses Paar ist schon entschieden worden.");
     if (choice === "nein") await rejectReview(ctx, Number(change.doc_id), [id]);
@@ -283,7 +285,7 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
     const found = job(c);
     if (found.stage !== "ocr" || found.state !== "failed")
       throw new ActionError(409, "Dieses Dokument wartet nicht auf eine Entscheidung.");
-    finishWithoutText(ctx, found);
+    await finishWithoutText(ctx, found);
     return ["/verlauf", "abgeschlossen"];
   });
   act("/altbestand/starten", async (c) => {

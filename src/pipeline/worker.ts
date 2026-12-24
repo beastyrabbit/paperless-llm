@@ -1,6 +1,6 @@
 import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
-import { HttpError, id, NetworkError, now } from "../util.js";
+import { HttpError, id, json, NetworkError, now } from "../util.js";
 import { continueWaiting, serviceTags } from "./apply.js";
 import { BACKFILL, backfillMayRun, syncArchive } from "./archive.js";
 import type { Context } from "./context.js";
@@ -49,6 +49,7 @@ export function retryJob(ctx: Context, jobId: string) {
     state: "queued",
     attempts: 0,
     failures: 0,
+    tag_left: 0,
     lease_owner: null,
     lease_expires_at: null,
     next_attempt_at: null,
@@ -71,7 +72,11 @@ export class Worker {
     if (competing.length)
       console.warn(`Competing Paperless native matchers enabled on ${competing.length} entities`);
   }
-  private request(doc: PaperlessDocument) {
+  private async request(doc: PaperlessDocument) {
+    const left = this.ctx.db
+      .prepare("SELECT * FROM jobs WHERE doc_id=? AND stage='metadata' AND tag_left=1")
+      .get(doc.id) as Job | undefined;
+    if (left) return this.markFailed(left);
     const active = this.ctx.db
       .prepare(
         "SELECT * FROM jobs WHERE doc_id=? AND stage='metadata' AND state IN ('queued','running','retry_wait','waiting')",
@@ -91,12 +96,19 @@ export class Worker {
     const tags = await this.ctx.paperless.listEntities("tag");
     const tag = tags.find(({ name }) => name === this.ctx.config.tags.requested);
     const requested = tag ? await this.ctx.paperless.listDocuments({ tags__id__all: tag.id }) : [];
+    // Where the tag is gone by now, the next one is a new request.
+    this.ctx.db
+      .prepare(
+        "UPDATE jobs SET tag_left=0 WHERE tag_left=1 AND doc_id NOT IN (SELECT value FROM json_each(?))",
+      )
+      .run(json(requested.map(({ id }) => id)));
     const hasText = (doc: PaperlessDocument) => ocrState(doc.content).state === "ready";
-    for (const doc of requested) if (hasText(doc)) this.request(doc);
-    await tendOcrQueue(this.ctx, [
-      ...(await waitingForText(this.ctx)),
-      ...requested.filter((doc) => !hasText(doc)),
-    ]);
+    for (const doc of requested) if (hasText(doc)) await this.request(doc);
+    await tendOcrQueue(
+      this.ctx,
+      await waitingForText(this.ctx),
+      requested.filter((doc) => !hasText(doc)),
+    );
     await this.resumeWaiting();
   }
   /** Notices decisions that were made in Paperless instead of the review. */
@@ -129,8 +141,18 @@ export class Worker {
       lease_expires_at: null,
       next_attempt_at: retry ? new Date(Date.now() + wait).toISOString() : null,
       last_error: error instanceof Error ? error.message.slice(0, 300) : "Processing failed",
+      tag_left: retry ? 0 : 1,
     });
-    if (!retry) await serviceTags(this.ctx, job.doc_id, "failed");
+    if (!retry) await this.markFailed(job);
+  }
+  /** Otherwise the next poll would take the old request tag for a new request and pay again. */
+  private async markFailed(job: Job) {
+    try {
+      await serviceTags(this.ctx, job.doc_id, "failed");
+      updateJob(this.ctx.db, job.id, { tag_left: 0 });
+    } catch {
+      console.error("Could not mark a failed document in Paperless; will retry");
+    }
   }
   private async process(job: Job) {
     const heartbeat = this.extendLease(job);

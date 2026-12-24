@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
-import { loadConfig, parseConfig, redactedConfig } from "../src/config/index.js";
+import { loadConfig, parseConfig } from "../src/config/index.js";
 import { migrate, openDb } from "../src/db/db.js";
 import { enqueue, propose, recordChange } from "../src/db/store.js";
 import { testConfig } from "./helpers.js";
@@ -25,7 +25,7 @@ describe("configuration", () => {
   });
   it.each([
     { fields: { total: { kind: "float" } } },
-    { jev: { unknown: true } },
+    { decision: { unknown: true } },
     { paperless: { token: "forbidden-in-yaml" } },
     { llm: { maxJsonRepairRetries: 2 } },
   ])("rejects unsafe config %j", (override) => {
@@ -53,16 +53,14 @@ describe("configuration", () => {
     legacy.ocr = { enabled: false, notBefore: "2026-11-22" };
     legacy.stagingMode = "dependency_aware";
     legacy.documentTypes = {};
-    legacy.jev.shortlistLimit = 50;
-    legacy.jev.thresholds.consolidation = 0.98;
+    legacy.jev = { model: "jev-latest", shortlistLimit: 50 };
     legacy.polling.maxAttempts = 5;
     const result = parseConfig(legacy);
     expect(result.retired).toEqual([
       "documentTypes",
       "stagingMode",
       "ocr",
-      "jev.shortlistLimit",
-      "jev.thresholds.consolidation",
+      "jev",
       "polling.maxAttempts",
     ]);
     expect(result.configHash).toBe(parseConfig(raw).configHash);
@@ -84,9 +82,7 @@ describe("configuration", () => {
       PAPERLESS_TOKEN: "fixture-private",
       LLM_API_KEY: "fixture-cloud",
     });
-    expect(JSON.stringify(redactedConfig(loaded.config, loaded.secrets))).not.toContain(
-      "fixture-private",
-    );
+    expect(JSON.stringify(loaded.config)).not.toContain("fixture-private");
     expect(() => loadConfig({ PAPERLESS_LLM_CONFIG: path })).toThrow("PAPERLESS_TOKEN");
   });
 });
@@ -119,11 +115,13 @@ describe("database", () => {
         ('j3','k3',0,'consolidation','done','h','t','t');
       INSERT INTO proposals(id,proposal_kind,entity_kind,dedup_key,payload_json,status,created_at) VALUES
         ('p1','new_entity','tag','new','{"name":"N"}','pending','t'),
-        ('p2','merge','tag','merge','{}','approved','t');
+        ('p2','merge','tag','merge','{}','approved','t'),
+        ('p3','new_entity','correspondent','new:correspondent:n','{"name":"N"}','pending','t');
       INSERT INTO changes(id,doc_id,proposal_id,kind,field_name,status,verified_at,created_at) VALUES
         ('c1',1,'p1','document_field','tag:N','staged',NULL,'t'),
         ('c2',1,'p2','consolidation_merge','correspondent','applied','t','t'),
         ('c3',1,'p2','consolidation_merge','correspondent','undone','t','t'),
+        ('c5',1,'p3','document_field','correspondent','staged',NULL,'t'),
         ('c4',NULL,'p2','entity_create','retired_entity','applied','t','t');
     `);
     migrate(db);
@@ -132,14 +130,27 @@ describe("database", () => {
         (row) => row.id,
       );
     expect(ids("jobs")).toEqual(["j1"]);
-    expect(ids("proposals")).toEqual(["p1"]);
-    expect(ids("changes")).toEqual(["c1", "c2"]);
+    expect(ids("proposals")).toEqual(["p3"]);
+    expect(ids("changes")).toEqual(["c2", "c5"]);
     expect(db.pragma("foreign_key_check")).toEqual([]);
     expect(db.pragma("user_version", { simple: true })).toBe(3);
     recordChange(db, { docId: 2, field: "title", original: "", proposed: "New" });
     enqueue(db, 2, "metadata", "k4", "h");
     propose(db, "tag", "another", { name: "M" });
     db.close();
+  });
+  it("refuses to upgrade while 1.0.0 still has to read documents", () => {
+    const directory = mkdtempSync(join(tmpdir(), "paperless-v2-"));
+    for (const file of ["001_core.sql", "002_runtime_state.sql"])
+      copyFileSync(join("src/db/migrations", file), join(directory, file));
+    const db = new Database(":memory:");
+    migrate(db, pathToFileURL(`${directory}/`));
+    db.exec("INSERT INTO sources(doc_id,ocr_status,updated_at) VALUES(1,'discovered','t')");
+    expect(() => migrate(db)).toThrow("1 documents still wait for OCR");
+    expect(db.pragma("user_version", { simple: true })).toBe(2);
+    db.exec("UPDATE sources SET ocr_status='failed'");
+    migrate(db);
+    expect(db.pragma("user_version", { simple: true })).toBe(3);
   });
   it("rolls back a broken migration transaction", () => {
     const db = openDb(":memory:");

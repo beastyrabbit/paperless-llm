@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "paperless-ocr-mistral"
 version = "0.1.0"
-description = "Mistral OCR parser plugin for Paperless-ngx with a Tesseract fallback and a daily page budget"
+description = "Paperless-ngx parser plugin that reads documents with Mistral OCR"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "GPL-3.0-or-later"

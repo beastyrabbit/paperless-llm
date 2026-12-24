@@ -26,13 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Mistral OCR, its page budget and the `reconcile` command. The plugin in
   `ocr-plugin/` replaces them.
 - Catalog consolidation, its page, aliases and the `consolidate` and `undo` commands.
-- `stagingMode: document`, `documentTypes`, `jev.shortlistLimit`,
+- `stagingMode: document`, `documentTypes`,
   `polling.maxAttempts` and the duplicate `/actions/*` routes.
 
 ### Changed
 
 - The interface is new and German: `/`, `/pruefen`, `/verlauf`, `/einstellungen`.
-- Jev decides among all existing entries at once. The language model reads the open
+- Gemini Decision 2 replaces Jev. `decision` and `DECISION_API_KEY` replace `jev` and
+  `JEV_API_KEY`.
+- The decision model chooses among all existing entries at once. The language model reads the open
   fields afterwards, with the settled type and sender as context.
 - Outages of a service never fail a document. It waits until the service is back.
 - 1.0.0 configuration keys for removed features are ignored with a warning for
@@ -40,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A document type already set in Paperless is used instead of being classified again.
 - A new run replaces values that an earlier run left for review.
 - The example configuration uses `gpt-6.1-terra`.
-- `calibrate` reports its Jev usage in the command output.
+- `calibrate` reports its token usage in the command output.
 
 ## [0.1.0] - 2025-01-06
 

@@ -12,6 +12,8 @@ export interface Job {
   attempts: number;
   /** Attempts with an unusable answer. Outages do not count. */
   failures: number;
+  /** 1 if the request tag could not be removed. While it is still there, it is no new request. */
+  tag_left: 0 | 1;
   lease_owner: string | null;
   lease_expires_at: string | null;
   next_attempt_at: string | null;

@@ -1,18 +1,17 @@
 import type { Entity } from "../paperless/client.js";
-import { MAX_OPTIONS } from "../providers/jev.js";
+import { MAX_OPTIONS } from "../providers/decisions.js";
 
-export const NONE = "__NONE_APPLIES__";
-export const UNRESOLVED = "__UNRESOLVED__";
-export function normalize(value: string): string {
-  return value
+/** Compares names without accents, punctuation and, unless they matter, legal forms. */
+export function normalize(value: string, keepLegalForm = false): string {
+  const plain = value
     .toLowerCase()
     .replace(/ä/g, "ae")
     .replace(/ö/g, "oe")
     .replace(/ü/g, "ue")
     .replace(/ß/g, "ss")
     .normalize("NFKD")
-    .replace(/\p{M}/gu, "")
-    .replace(/\b(gmbh|ag|ug|e\.?\s?v\.?|kg|mbh|co)\b/g, " ")
+    .replace(/\p{M}/gu, "");
+  return (keepLegalForm ? plain : plain.replace(/\b(gmbh|ag|ug|e\.?\s?v\.?|kg|mbh|co)\b/g, " "))
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim()
     .replace(/\s+/g, " ");

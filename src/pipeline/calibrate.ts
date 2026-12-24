@@ -31,13 +31,13 @@ function compare(
 }
 /** Compares the decision model with the metadata in Paperless. Writes nothing. */
 export async function calibrate(ctx: Context) {
-  const jevUsage = { calls: 0, inputTokens: 0, outputTokens: 0 };
+  const usage = { calls: 0, inputTokens: 0, outputTokens: 0 };
   const counted: Context = {
     ...ctx,
-    jev: ctx.jev.withAccounting((usage) => {
-      jevUsage.calls++;
-      jevUsage.inputTokens += usage.input_tokens;
-      jevUsage.outputTokens += usage.output_tokens;
+    decisions: ctx.decisions.withAccounting((tokens) => {
+      usage.calls++;
+      usage.inputTokens += tokens.input_tokens;
+      usage.outputTokens += tokens.output_tokens;
     }),
   };
   const catalog = await ctx.paperless.catalog();
@@ -55,7 +55,7 @@ export async function calibrate(ctx: Context) {
   }
   return {
     documents: documents.length,
-    jevUsage,
+    usage,
     fields: Object.fromEntries(
       Object.entries(rows).map(([field, row]) => [
         field,

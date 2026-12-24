@@ -43,6 +43,10 @@ export async function extract(
     JSON.stringify({
       document_type: settled.type ?? null,
       sender: settled.correspondent ?? null,
+      // Some local servers use the schema only as a grammar and never show it to the model.
+      fields: Object.fromEntries(
+        fields.map(({ description }, index) => [`f${index}`, description]),
+      ),
       document: doc.content,
     }),
   )) as Record<string, unknown>;

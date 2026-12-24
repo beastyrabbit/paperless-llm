@@ -1,12 +1,12 @@
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
 import { sha256 } from "../util.js";
-import { type Config, configSchema } from "./schema.js";
+import { configSchema } from "./schema.js";
 
 export type { Config, Route } from "./schema.js";
 export interface Secrets {
   paperlessToken?: string;
-  jevApiKey?: string;
+  decisionApiKey?: string;
   llmApiKey?: string;
   localLlmApiKey?: string;
 }
@@ -41,9 +41,8 @@ function dropRetiredKeys(value: unknown) {
   drop(raw, "documentTypes", "documentTypes");
   drop(raw, "stagingMode", "stagingMode");
   drop(raw, "ocr", "ocr");
-  const jev = raw?.jev as { thresholds?: unknown } | undefined;
-  drop(jev, "shortlistLimit", "jev.shortlistLimit");
-  drop(jev?.thresholds, "consolidation", "jev.thresholds.consolidation");
+  // Its URL, model and thresholds belong to another model. `decision` has replaced it.
+  drop(raw, "jev", "jev");
   drop(raw?.polling, "maxAttempts", "polling.maxAttempts");
   return { raw, retired };
 }
@@ -62,20 +61,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     );
   const secrets: Secrets = {
     paperlessToken: env.PAPERLESS_TOKEN,
-    jevApiKey: env.JEV_API_KEY,
+    decisionApiKey: env.DECISION_API_KEY || env.JEV_API_KEY,
     llmApiKey: env.LLM_API_KEY,
     localLlmApiKey: env.LOCAL_LLM_API_KEY,
   };
   if (!secrets.paperlessToken) throw new Error("PAPERLESS_TOKEN is required");
-  if (loaded.config.polling.enabled && !secrets.jevApiKey)
-    throw new Error("JEV_API_KEY is required when polling is enabled");
+  if (loaded.config.polling.enabled && !secrets.decisionApiKey)
+    throw new Error("DECISION_API_KEY is required when polling is enabled");
   return { ...loaded, secrets };
-}
-export function redactedConfig(config: Config, secrets: Secrets) {
-  return {
-    ...config,
-    credentials: Object.fromEntries(
-      Object.entries(secrets).map(([key, value]) => [key, value ? "configured" : "missing"]),
-    ),
-  };
 }

@@ -78,6 +78,15 @@ class Ledger:
                 (outcome, reason, free, run),
             )
 
+    def mark_lost(self, checksum: str) -> None:
+        """Count results that never reached Paperless like attempts that broke off."""
+        with self._open() as connection:
+            connection.execute(
+                "UPDATE runs SET outcome='uncertain',reason='the text did not reach Paperless' "
+                "WHERE checksum=? AND outcome='done'",
+                (checksum,),
+            )
+
     def allow(self, checksum: str) -> int:
         """Forget uncertain attempts, so that a document that was given up is tried again."""
         with self._open() as connection:

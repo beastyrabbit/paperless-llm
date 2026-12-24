@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Config } from "../config/index.js";
 import type { EntityKind } from "../db/store.js";
-import { endpoint, fetchJson } from "../util.js";
+import { endpoint, fetchJson, HttpError } from "../util.js";
 
 export const customValueSchema = z.object({ field: z.number().int(), value: z.unknown() });
 export const documentSchema = z
@@ -169,6 +169,15 @@ export class PaperlessClient {
   }
   async getDocument(id: number) {
     return documentSchema.parse(await this.call(`/documents/${id}/`));
+  }
+  /** Undefined for a document that does not exist any more. */
+  async findDocument(id: number) {
+    try {
+      return await this.getDocument(id);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) return;
+      throw error;
+    }
   }
   async pollTask(taskId: string, timeoutMs = 120_000) {
     const taskSchema = z

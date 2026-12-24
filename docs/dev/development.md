@@ -6,7 +6,7 @@ documents for the pages, and numbered transactional SQL migrations.
 SQLite uses WAL, FULL synchronous writes, and foreign-key enforcement.
 
 `src/paperless` implements the 3.5.1 document API, delta tag mutations, catalogs,
-reprocessing and task polling. `src/providers` has isolated Jev and OpenAI-compatible
+reprocessing and task polling. `src/providers` has isolated decision and OpenAI-compatible
 clients. The language model answers through `response_format: json_schema` with
 `strict: true`; it gets no tools. Provider errors never include response bodies,
 which can contain document text.
@@ -15,10 +15,10 @@ which can contain document text.
 
 | File | Step |
 | --- | --- |
-| `decide.ts` | Jev chooses among everything that exists in Paperless |
+| `decide.ts` | The decision model chooses among everything that exists in Paperless |
 | `resolve.ts` | The language model checks types and senders again where nothing fits |
 | `extract.ts`, `fields.ts` | The language model reads the remaining fields |
-| `gate.ts` | Quote, value type and a Jev cross-check decide between writing and asking |
+| `gate.ts` | Quote, value type and a cross-check by the decision model decide between writing and asking |
 | `apply.ts` | Writes with read-back, and all review decisions |
 | `ocrQueue.ts`, `ocrState.ts` | Documents the plugin has marked as unread |
 | `archive.ts` | Where each document stands, and batches of old documents |
@@ -56,7 +56,8 @@ every page and static asset through loopback HTTP, and verifies graceful SIGTERM
 Provider contracts:
 
 - Paperless 3.5.1 source: https://github.com/paperless-ngx/paperless-ngx/tree/v3.5.1/src/documents
-- Jev request/answer schemas: https://api.typesafe.ai/openapi.json
+- Decisions API: https://openrouter.ai/docs/guides/features/decisions
+- Limits of Gemini Decision: https://aistudio.google.com/docs/decisions
 
-Jev reports token counts; cost is recorded when supplied by the provider.
+The decision model reports token counts; cost is recorded when supplied by the provider.
 Never fabricate dollar estimates when the API does not report a cost.

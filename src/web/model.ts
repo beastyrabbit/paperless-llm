@@ -113,7 +113,9 @@ export async function reviewData(ctx: Context): Promise<ReviewData> {
   const examples = [...waiting.values()].flatMap(([first]) =>
     first ? [Number(first.doc_id)] : [],
   );
-  const linked = work.links.slice(0, DOCUMENTS_IN_FULL).map(({ doc_id }) => Number(doc_id));
+  const linked = work.links
+    .slice(0, DOCUMENTS_IN_FULL)
+    .flatMap(({ doc_id, field_name }) => [Number(doc_id), Number(field_name.split(":").at(-1))]);
   const wanted = [...new Set([...shown, ...examples, ...linked])];
   const documents = new Map<number, PaperlessDocument>();
   let catalog: Catalog | undefined;
@@ -121,8 +123,8 @@ export async function reviewData(ctx: Context): Promise<ReviewData> {
   if (wanted.length)
     try {
       catalog = await ctx.paperless.catalog();
-      const found = await Promise.all(wanted.map((id) => ctx.paperless.getDocument(id)));
-      for (const doc of found) documents.set(doc.id, doc);
+      const found = await Promise.all(wanted.map((id) => ctx.paperless.findDocument(id)));
+      for (const doc of found) if (doc) documents.set(doc.id, doc);
     } catch {
       unavailable = true;
     }
@@ -173,9 +175,12 @@ export interface HistoryRow {
 function stepOf(job: Job | undefined, doc: ArchiveDocument): number {
   if (doc.standing === "text" || doc.job_is_ocr) return 0;
   if (doc.standing === "fertig") return 5;
-  const progress = parseJson<Record<string, unknown>>(job?.response_json ?? null, {});
+  const progress = parseJson<{ typed?: { read?: unknown } } & Record<string, unknown>>(
+    job?.response_json ?? null,
+    {},
+  );
   if (doc.standing === "dir") return job?.state === "waiting" ? 2 : 4;
-  if (progress.read) return 4;
+  if (progress.typed?.read) return 4;
   if (progress.choicesApplied) return 3;
   return progress.decisions ? 2 : 1;
 }

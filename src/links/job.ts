@@ -82,6 +82,7 @@ function recordLink(ctx: Context, { name, linkField }: Rule, pair: LinkPair, tit
     checks: {
       customFieldId: linkField,
       linkTarget: pair.target,
+      identifier: pair.identifier,
       displayValue: `${title || "Document"} (No. ${pair.target})`,
       grounded: true,
       candidatePassed: pair.certain,

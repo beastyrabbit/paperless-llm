@@ -3,9 +3,11 @@ paperless:
   url: http://paperless:8000
   externalUrl: https://paperless.example.org
   requestTimeoutMs: 30000
-jev:
-  apiBaseUrl: https://api.typesafe.ai/v1/systemone
-  model: jev-latest
+# Chooses among existing types, senders, tags, paths and options.
+decision:
+  url: https://openrouter.ai/api/v1/decisions
+  model: google/gemini-decision-2
+  # How sure the model must be before a value is written. Check them with `calibrate`.
   thresholds:
     documentType: 0.9
     correspondent: 0.9

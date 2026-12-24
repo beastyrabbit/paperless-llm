@@ -41,8 +41,10 @@ function collectReferences(
     for (const { field, value } of doc.custom_fields) {
       if (!matchFieldIds.includes(field) || value === null || value === undefined) continue;
       const parts = chunks(String(value));
-      const key = parts.join("");
-      if (key.length < minLength || !/\d/.test(key)) continue;
+      const number = parts.join("");
+      if (number.length < minLength || !/\d/.test(number)) continue;
+      // An invoice and a contract may have the same number by chance.
+      const key = `${field}:${number}`;
       const entry = references.get(key) ?? { label: String(value), parts, owners: new Set() };
       entry.owners.add(doc.id);
       references.set(key, entry);

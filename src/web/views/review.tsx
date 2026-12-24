@@ -1,6 +1,7 @@
 import type { Change, Proposal } from "../../db/store.js";
 import type { Entity } from "../../paperless/client.js";
 import { fieldValue } from "../../pipeline/apply.js";
+import { groundedRange } from "../../pipeline/gate.js";
 import { parseJson } from "../../util.js";
 import { entityList, kindOf, proposalName, type ReviewData, shownValue } from "../model.js";
 import { checkLines, count, dateText, fieldName, valueText, whyHeld } from "../text.js";
@@ -107,7 +108,15 @@ function NewName({ proposal, data }: { proposal: Proposal; data: ReviewData }) {
                 />
               ))}
               <NameChoice value="anderer" title="Ein anderer vorhandener Eintrag" />
-              <NameChoice value="leer" title={`Kein ${kind}`} note="das Feld bleibt leer" />
+              <NameChoice
+                value="leer"
+                title={`Kein ${kind}`}
+                note={
+                  ids.length > 1
+                    ? `das Feld bleibt in allen ${ids.length} Dokumenten leer`
+                    : "das Feld bleibt leer"
+                }
+              />
             </div>
           </fieldset>
           <div class="filter">
@@ -276,8 +285,13 @@ function Slip({ id, changes, data }: { id: number; changes: Change[]; data: Revi
 }
 function LinkQuestion({ change, data }: { change: Change; data: ReviewData }) {
   const id = Number(change.doc_id);
-  const checks = parseJson<{ linkTarget?: number }>(change.check_results_json, {});
+  const checks = parseJson<{ linkTarget?: number; identifier?: string }>(
+    change.check_results_json,
+    {},
+  );
   const target = Number(checks.linkTarget);
+  const number = checks.identifier ?? "";
+  const targetText = data.documents.get(target)?.content;
   return (
     <article class="slip" id={`link-${change.id}`}>
       <div class="slip-margin">
@@ -290,11 +304,22 @@ function LinkQuestion({ change, data }: { change: Change; data: ReviewData }) {
           <h3 class="slip-title">Gehören diese beiden Dokumente zusammen?</h3>
           <p class="slip-sub">
             <a href={link(data, id)}>{titleOf(data, id)}</a> und{" "}
-            <a href={link(data, target)}>{titleOf(data, target)}</a> nennen dieselbe Nummer, haben
-            aber nicht denselben bekannten Absender.
+            <a href={link(data, target)}>{titleOf(data, target)}</a> nennen dieselbe Nummer
+            {number && ` ${number}`}, haben aber nicht denselben bekannten Absender.
           </p>
         </header>
-        <Excerpt text={data.documents.get(id)?.content} quote={change.evidence_quote} />
+        <Excerpt
+          text={data.documents.get(id)?.content}
+          quote={change.evidence_quote}
+          caption={<Original data={data} id={id} />}
+        />
+        {targetText && groundedRange(targetText, number) && (
+          <Excerpt
+            text={targetText}
+            quote={number}
+            caption={<Original data={data} id={target} />}
+          />
+        )}
         <form class="actions" method="post" action={`/pruefen/verknuepfungen/${change.id}`}>
           <button
             class="btn btn-primary"
@@ -314,6 +339,7 @@ function LinkQuestion({ change, data }: { change: Change; data: ReviewData }) {
           >
             Nicht verknüpfen
           </button>
+          <p class="actions-note">Ein abgelehntes Paar wird nicht wieder vorgeschlagen.</p>
         </form>
       </div>
     </article>
@@ -369,7 +395,10 @@ export function ReviewPage({ data, notice }: { data: ReviewData; notice?: string
       )}
       {work.documents.size > 0 && (
         <Part id="docs" title="Felder" lead>
-          <p>Was sicher war, steht schon in Paperless. Hier steht, was unsicher blieb.</p>
+          <p>
+            Was sicher war, steht schon in Paperless. Hier steht, was unsicher blieb. Verworfenes
+            kommt nur wieder, wenn du das Dokument neu verarbeiten lässt.
+          </p>
         </Part>
       )}
       {shown.map((id) => (

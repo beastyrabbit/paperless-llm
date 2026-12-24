@@ -23,7 +23,7 @@ await writeFile(configPath, stringify(config));
 const processUnderTest = spawn(process.execPath, ["dist/cli.js", "serve"], {
   env: { ...process.env, PAPERLESS_LLM_CONFIG: configPath,
     PAPERLESS_LLM_DB: join(directory, "state.db"), PAPERLESS_TOKEN: "artifact-fixture",
-    JEV_API_KEY: "", LLM_API_KEY: "", LOCAL_LLM_API_KEY: "",
+    DECISION_API_KEY: "", LLM_API_KEY: "", LOCAL_LLM_API_KEY: "",
     APP_VERSION: "1.2.3", APP_REVISION: "a".repeat(40) },
   stdio: ["ignore", "pipe", "pipe"],
 });

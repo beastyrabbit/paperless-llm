@@ -73,8 +73,8 @@ document fails, Paperless reports the error and keeps the old text.
 
 Only requests that certainly were not processed are repeated right away: failed
 connections and HTTP 429, up to three times. After a timeout or a server error the
-pages may already be charged. They count towards the budget, and the next attempts
-wait 1, 6, 24 and 24 hours. After five such attempts the document is blocked. To
+pages may already be charged. The same holds for a result that Paperless could not
+save. These pages count towards the budget, and the next attempts wait 1, 6, 24 and 24 hours. After five such attempts the document is blocked. To
 allow it again, use the checksum from its text:
 
 ```sh

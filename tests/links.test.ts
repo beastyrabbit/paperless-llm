@@ -86,6 +86,13 @@ describe("link matching", () => {
     });
     expect(result.pairs).toMatchObject([{ doc: 2, target: 1, certain: false }]);
   });
+  it("does not mix up numbers of different fields", async () => {
+    const contract = owner(2, "AB-1234");
+    contract.custom_fields = [{ field: 104, value: "AB-1234" }];
+    contract.content = "";
+    const result = await matchLinks([owner(1, "AB-1234"), contract], [103, 104], rule);
+    expect(result.pairs).toEqual([]);
+  });
 });
 describe("link run", () => {
   it("writes certain links, holds uncertain ones and keeps existing values", async () => {
@@ -109,7 +116,7 @@ describe("link run", () => {
     expect(links(3)).toBeUndefined();
     expect(fixture.docs.get(3)?.tags).toEqual([99, 11]);
     expect(fixture.docs.get(2)?.tags).toEqual([99]);
-    expect(fixture.providerCalls("jev.test")).toHaveLength(0);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(0);
     expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
     const html = await (await createApp(fixture.ctx).request("/pruefen")).text();
     expect(html).toContain("Gehören diese beiden Dokumente zusammen?");

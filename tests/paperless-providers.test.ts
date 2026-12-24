@@ -51,35 +51,59 @@ describe("Paperless client", () => {
     await expect(fixture.ctx.paperless.getDocument(1)).rejects.not.toThrow("private-body");
   });
 });
-describe("Jev", () => {
+describe("decision model", () => {
   const choice = (criteria: Record<string, string>) =>
     ({ type: "choice", instructions: "pick", criteria }) as const;
   const noul = { type: "noul", instructions: "check" } as const;
   it("answers several questions with one request and records the usage", async () => {
     fixture = new Fixture();
-    fixture.jev = (question) => (question.type === "choice" ? ["b", 0.7] : 0.01);
+    fixture.decide = (question) => (question.type === "choice" ? ["b", 0.7] : 0.01);
     const account = vi.fn();
-    const client = fixture.ctx.jev.withAccounting(account);
+    const client = fixture.ctx.decisions.withAccounting(account);
     expect(await client.decide("source", { x: choice({ a: "A", b: "B" }), y: noul })).toEqual({
       x: { value: "b", confidence: 0.7 },
       y: { value: "no", confidence: 0.99 },
     });
     expect(account).toHaveBeenCalledWith({ input_tokens: 100, output_tokens: 10, cost: 0.01 });
     expect(fixture.calls).toHaveLength(1);
-    expect(fixture.calls[0]?.body).toMatchObject({ model: "jev-latest", state: "source" });
+    expect(fixture.calls[0]?.body).toMatchObject({
+      model: "google/gemini-decision-2",
+      state: "source",
+    });
+  });
+  it("takes a missing confidence from the probabilities and leaves refusals open", async () => {
+    fixture = new Fixture();
+    const answers = {
+      sure: { type: "choice", choice: "a", probabilities: { a: 0.8, b: 0.2 } },
+      bare: { type: "choice", choice: "a" },
+      refused: { type: "refusal" },
+    };
+    fixture.fail = () =>
+      respond({ model: "m", answers, usage: { input_tokens: 1, output_tokens: 0 } });
+    const question = choice({ a: "A", b: "B" });
+    const questions = { sure: question, bare: question, refused: question, missing: noul };
+    expect(await fixture.ctx.decisions.decide("x", questions)).toEqual({
+      sure: { value: "a", confidence: 0.8 },
+      bare: { value: "a", confidence: 0 },
+    });
   });
   it("rejects excessive choices, invalid probabilities, and unknown answers", async () => {
     fixture = new Fixture();
     const many = Object.fromEntries(Array.from({ length: 256 }, (_, i) => [i, "value"]));
-    await expect(fixture.ctx.jev.decide("x", { x: choice(many) })).rejects.toThrow("255");
-    await expect(fixture.ctx.jev.decide("x", { x: choice({}) })).rejects.toThrow("255");
+    await expect(fixture.ctx.decisions.decide("x", { x: choice(many) })).rejects.toThrow("255");
+    const single = { x: choice({ a: "A" }) };
+    await expect(fixture.ctx.decisions.decide("x", single)).rejects.toThrow("2 to 255");
     expect(fixture.calls).toHaveLength(0);
-    fixture.jev = () => 1.1;
-    await expect(fixture.ctx.jev.decide("x", { x: noul })).rejects.toThrow();
-    fixture.jev = () => ["unknown"];
-    await expect(fixture.ctx.jev.decide("x", { x: choice({ a: "A" }) })).rejects.toThrow("unknown");
-    fixture.jev = () => 0.5;
-    await expect(fixture.ctx.jev.decide("x", { x: choice({ a: "A" }) })).rejects.toThrow("match");
+    fixture.decide = () => 1.1;
+    await expect(fixture.ctx.decisions.decide("x", { x: noul })).rejects.toThrow();
+    fixture.decide = () => ["unknown"];
+    await expect(
+      fixture.ctx.decisions.decide("x", { x: choice({ a: "A", b: "B" }) }),
+    ).rejects.toThrow("unknown");
+    fixture.decide = () => 0.5;
+    await expect(
+      fixture.ctx.decisions.decide("x", { x: choice({ a: "A", b: "B" }) }),
+    ).rejects.toThrow("match");
   });
 });
 describe("OpenAI-compatible structured answers", () => {

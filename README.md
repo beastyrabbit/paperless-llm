@@ -9,7 +9,7 @@ every custom field that exists in Paperless, in this order:
 1. **Text.** The Paperless parser plugin in [ocr-plugin](ocr-plugin/README.md)
    reads every document with Mistral OCR. There is no other text recognition. A
    document Mistral cannot read right now waits in a queue.
-2. **Choices.** TypeSafe Jev picks the type, sender, tags, storage path and all
+2. **Choices.** Gemini Decision 2 picks the type, sender, tags, storage path and all
    select fields from what exists in Paperless.
 3. **New names.** Where no type or sender fits, a language model checks the whole
    catalog again. Only then does it propose a new entry, which you decide on.
@@ -54,14 +54,14 @@ An empty `server.allowedHosts` accepts only loopback `Host` headers (`localhost`
 when deploying behind a reverse proxy or cluster Service. Entries can include a
 port for an exact host-and-port match. Same-origin checks apply to every POST.
 
-TypeSafe Jev can be called directly (`https://api.typesafe.ai/v1/systemone`,
-model `jev-latest`) or through OpenRouter (`https://openrouter.ai/api/v1/systemone`,
-model `typesafe/jev-latest`, with `JEV_API_KEY` set to your OpenRouter key).
+The decision model is called through the OpenRouter Decisions API with your
+OpenRouter key in `DECISION_API_KEY`. The thresholds under `decision.thresholds` are
+starting values. `calibrate` shows how often the model is right on your documents.
 
 Polling is disabled in the example. Enable it deliberately before starting
 unattended work. Existing non-empty metadata is preserved for review.
 
-Environment secrets are `PAPERLESS_TOKEN`, `JEV_API_KEY`, `LLM_API_KEY`, and optional `LOCAL_LLM_API_KEY`. Configuration comes from
+Environment secrets are `PAPERLESS_TOKEN`, `DECISION_API_KEY`, `LLM_API_KEY`, and optional `LOCAL_LLM_API_KEY`. Configuration comes from
 `PAPERLESS_LLM_CONFIG` or `./config.yaml`; the database path comes from
 `PAPERLESS_LLM_DB` or `./data/paperless.db`.
 
@@ -85,7 +85,7 @@ pnpm cli links
 ```
 
 `calibrate` reads existing document metadata as a comparison baseline. It calls
-Jev, reports the token usage, and does not write Paperless metadata.
+the decision model, reports the token usage, and does not write Paperless metadata.
 
 `links` runs the document-link job once. With `--dry-run` it only counts what it
 would link or hold. It calls no AI provider.

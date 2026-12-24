@@ -1,7 +1,7 @@
 import type { Standing } from "../../pipeline/archive.js";
 import type { HistoryRow, LinkRun, Shell } from "../model.js";
 import { shownValue } from "../model.js";
-import { count, dateText, explain, fieldName, sourceText, valueText } from "../text.js";
+import { count, dateText, explain, fieldName, sourceText, technical, valueText } from "../text.js";
 import { Cells, Empty, Facts, Ledger, Mark, Part } from "./components.js";
 import { Layout } from "./layout.js";
 
@@ -22,6 +22,7 @@ const marks: Record<Standing, string> = {
   fehler: "s-fail",
   offen: "s-todo",
 };
+export const stepNames = ["Text", "Auswahl", "neue Namen", "Felder", "Schreiben"];
 export function Steps({ row }: { row: HistoryRow }) {
   return (
     <span class="steps" aria-hidden="true">
@@ -149,7 +150,7 @@ function LinkRuns({ runs }: { runs: LinkRun[] }) {
                 report?.linked ?? 0,
                 report?.held ?? 0,
                 job.state === "failed" ? (
-                  <Mark kind="fail">{job.last_error}</Mark>
+                  <Mark kind="fail">{technical(job.last_error)}</Mark>
                 ) : (
                   <Mark kind={job.state === "done" ? "ok" : "none"}>
                     {job.state === "done" ? "fertig" : "läuft oder eingeplant"}
@@ -200,7 +201,7 @@ export function HistoryPage({ data, notice }: { data: HistoryData; notice?: stri
         id="runs"
         title="Dokumente"
         wide
-        note="Die fünf Kästchen sind Text, Auswahl, neue Namen, Felder und Schreiben."
+        note={`Die fünf Kästchen sind ${stepNames.slice(0, 4).join(", ")} und ${stepNames[4]}.`}
       >
         <form class="filters" method="get" action="/verlauf">
           <fieldset class="filter">

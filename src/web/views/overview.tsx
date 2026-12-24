@@ -1,9 +1,9 @@
 import type { Config } from "../../config/index.js";
 import { type Batch, PAUSE_AT, type Standing } from "../../pipeline/archive.js";
 import type { HistoryRow, LinkRun, OpenWork, Shell } from "../model.js";
-import { count, dateText, explain } from "../text.js";
+import { count, dateText, explain, technical } from "../text.js";
 import { Alert, Cells, Empty, Facts, Ledger, Part } from "./components.js";
-import { Steps } from "./history.js";
+import { Steps, stepNames } from "./history.js";
 import { Layout } from "./layout.js";
 import { type ServiceState, Services } from "./settings.js";
 
@@ -83,7 +83,7 @@ function Backfill({ shell, batch }: { shell: Shell; batch?: Batch }) {
     <Part
       id="altbestand"
       title="Altbestand"
-      note="Dokumente, die der Dienst noch nie bearbeitet hat."
+      note="Dokumente, die der Dienst noch nie bearbeitet hat. Er nimmt den Text, der in Paperless steht. Soll Mistral ihn neu lesen, wähle dort vorher „Erneut verarbeiten“."
     >
       <div class="part-body">
         <p>
@@ -104,7 +104,7 @@ function Backfill({ shell, batch }: { shell: Shell; batch?: Batch }) {
               ]}
             />
             <form class="actions" method="post" action="/altbestand/anhalten">
-              <button class="btn" type="submit">
+              <button class="btn" type="submit" id="stapel-anhalten">
                 Stapel anhalten
               </button>
               <p class="actions-note">Was schon läuft, wird noch fertig.</p>
@@ -118,6 +118,7 @@ function Backfill({ shell, batch }: { shell: Shell; batch?: Batch }) {
               .map((size, index, all) => (
                 <button
                   key={size}
+                  id={`stapel-${index}`}
                   class={index ? "btn" : "btn btn-primary"}
                   type="submit"
                   name="anzahl"
@@ -187,13 +188,15 @@ function Links({ link, config }: { link?: LinkRun; config: Config["documentLinks
                   "Ergebnis",
                   ran?.report
                     ? `${ran.report.linked} verknüpft, ${ran.report.held} bei dir`
-                    : (ran?.job.last_error ?? "steht noch aus"),
+                    : ran
+                      ? technical(ran.job.last_error)
+                      : "steht noch aus",
                 ],
                 ["Nächster Lauf", next ? dateText(new Date(next).toISOString()) : "in Kürze"],
               ]}
             />
             <form class="actions" method="post" action="/verknuepfung/lauf">
-              <button class="btn" type="submit">
+              <button class="btn" type="submit" id="verknuepfung-lauf">
                 Jetzt ausführen
               </button>
             </form>
@@ -238,7 +241,7 @@ export function OverviewPage({ data, notice }: { data: OverviewData; notice?: st
       refresh
       action={
         shell.decisions > 0 && (
-          <a class="btn btn-primary" href="/pruefen">
+          <a class="btn btn-primary" id="jetzt-pruefen" href="/pruefen">
             Jetzt prüfen
           </a>
         )
@@ -275,6 +278,9 @@ export function OverviewPage({ data, notice }: { data: OverviewData; notice?: st
             <a href={`${shell.externalUrl}/documents/${running.doc.id}/details`}>
               {running.doc.title || `Nr. ${running.doc.id}`}
             </a>
+            <small class="step-of">
+              Schritt {running.step + 1} von 5: {stepNames[running.step]}
+            </small>
           </p>
         </Part>
       )}

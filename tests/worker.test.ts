@@ -3,7 +3,7 @@ import { enqueue, getJob, type Job, type Proposal, updateJob } from "../src/db/s
 import { acceptProposal, heldChanges, rejectReview } from "../src/pipeline/apply.js";
 import { NONE } from "../src/pipeline/decide.js";
 import { recoverLeases, retryJob, Worker } from "../src/pipeline/worker.js";
-import type { JevQuestion } from "../src/providers/jev.js";
+import type { DecisionQuestion } from "../src/providers/decisions.js";
 import { document, Fixture, respond } from "./helpers.js";
 
 let fixture: Fixture;
@@ -31,7 +31,7 @@ const reprocessed = () =>
   fixture.calls
     .filter(({ url }) => url.pathname === "/api/documents/reprocess/")
     .map(({ body }) => (body as { documents: number[] }).documents[0]);
-const noType = (original: Fixture["jev"]) => (question: JevQuestion) =>
+const noType = (original: Fixture["decide"]) => (question: DecisionQuestion) =>
   question.instructions.startsWith("What type") ? ([NONE] as [string]) : original(question);
 
 describe("one document", () => {
@@ -54,14 +54,14 @@ describe("one document", () => {
     );
     expect(jobs()).toMatchObject([{ state: "done", last_error: null }]);
     // One request to decide, one to read, one to double-check amounts. No catalog check.
-    expect(fixture.providerCalls("jev.test")).toHaveLength(2);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(2);
     expect(fixture.providerCalls("cloud.test")).toHaveLength(1);
     await worker.tick();
     expect(jobs()).toHaveLength(1);
   });
   it("reads fields only after a new type was decided by a person", async () => {
     setup();
-    fixture.jev = noType(fixture.jev);
+    fixture.decide = noType(fixture.decide);
     fixture.llm.catalog_check = () => ({
       document_type: { decision: "new", id: null, name: "Lieferschein", quote: "Acme GmbH" },
     });
@@ -84,7 +84,7 @@ describe("one document", () => {
   });
   it.each(["paperless", "reject"])("continues after a decision by %s", async (how) => {
     setup();
-    fixture.jev = noType(fixture.jev);
+    fixture.decide = noType(fixture.decide);
     await worker.tick();
     expect(jobs()).toMatchObject([{ state: "waiting" }]);
     if (how === "paperless") doc().document_type = 2;
@@ -99,14 +99,32 @@ describe("one document", () => {
     fixture.ctx.config.fields.category = { documentTypes: ["Invoice"], ignore: false };
     await worker.tick();
     expect(doc().custom_fields).toContainEqual({ field: 105, value: "option-a" });
-    expect(fixture.providerCalls("jev.test")).toHaveLength(3);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(3);
+  });
+  it("asks for them as well when a person settled the type", async () => {
+    setup();
+    fixture.ctx.config.fields.category = { documentTypes: ["Invoice"], ignore: false };
+    fixture.decide = noType(fixture.decide);
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "waiting" }]);
+    doc().document_type = 2;
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(doc().custom_fields).toContainEqual({ field: 105, value: "option-a" });
+  });
+  it("keeps a title a person wrote without asking about it", async () => {
+    setup({ title: "Mein Titel" });
+    await worker.tick();
+    expect(doc().title).toBe("Mein Titel");
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(heldChanges(fixture.ctx, 1)).toEqual([]);
   });
   it("stops at text that nobody can read", async () => {
     setup();
-    fixture.jev = () => 0.01;
+    fixture.decide = () => 0.01;
     fixture.catalog.document_types = [];
     fixture.catalog.correspondents = [];
-    fixture.jev = (question) => (question.type === "choice" ? [NONE] : 0.01);
+    fixture.decide = (question) => (question.type === "choice" ? [NONE] : 0.01);
     await worker.tick();
     expect(jobs()[0]).toMatchObject({ state: "failed", attempts: 1 });
     expect(jobs()[0]?.last_error).toContain("not readable");
@@ -118,7 +136,7 @@ describe("outages and retries", () => {
   it.each([
     ["cloud.test", 503],
     ["cloud.test", 401],
-    ["jev.test", 402],
+    ["decision.test", 402],
     ["paperless.test", 502],
   ])("waits as long as %s answers %i and pays for no step twice", async (host, status) => {
     setup();
@@ -131,18 +149,19 @@ describe("outages and retries", () => {
       runNow(job);
     }
     expect(doc().tags).not.toContain(12);
-    const before = fixture.providerCalls("jev.test").length;
+    const before = fixture.providerCalls("decision.test").length;
     fixture.fail = undefined;
     await worker.tick();
     expect(getJob(fixture.db, job.id)?.state).toBe("done");
-    if (host === "cloud.test") expect(fixture.providerCalls("jev.test").length - before).toBe(1);
+    if (host === "cloud.test")
+      expect(fixture.providerCalls("decision.test").length - before).toBe(1);
   });
   it("waits an hour at most between attempts", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
     setup();
     const job = enqueue(fixture.db, 1, "metadata", "job", fixture.ctx.configHash);
     updateJob(fixture.db, job.id, { attempts: 40 });
-    fixture.fail = (url) => (url.host === "jev.test" ? respond({}, 503) : undefined);
+    fixture.fail = (url) => (url.host === "decision.test" ? respond({}, 503) : undefined);
     await worker.tick();
     expect(getJob(fixture.db, job.id)?.next_attempt_at).toBe("2026-12-01T01:00:00.000Z");
   });
@@ -176,17 +195,74 @@ describe("outages and retries", () => {
     await worker.tick();
     expect(jobs()).toMatchObject([{ state: "retry_wait", attempts: 5, failures: 1 }]);
   });
+  it("takes a leftover request tag for no new request and removes it later", async () => {
+    setup();
+    fixture.llm.document_fields = () => "not json";
+    const refuse = (url: URL) =>
+      url.pathname.endsWith("/bulk_edit/") ? respond({}, 403) : undefined;
+    fixture.fail = refuse;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await worker.tick();
+      if (jobs()[0]?.state === "retry_wait") runNow(jobs()[0]);
+    }
+    expect(jobs()).toMatchObject([{ state: "failed", tag_left: 1 }]);
+    expect(fixture.providerCalls("cloud.test")).toHaveLength(6);
+    fixture.fail = undefined;
+    await worker.tick();
+    expect(doc().tags).toEqual([99, 12]);
+    expect(jobs()).toMatchObject([{ state: "failed", tag_left: 0 }]);
+    // Now the tag means a new request again.
+    doc().tags = [99, 10];
+    await worker.tick();
+    expect(jobs()).toHaveLength(2);
+  });
+  it("pays for the catalog check once while the next service is down", async () => {
+    setup();
+    fixture.ctx.config.fields.category = { documentTypes: ["Invoice"], ignore: false };
+    const original = fixture.decide;
+    fixture.decide = (question) =>
+      question.instructions.startsWith("What type") ? ["2", 0.6] : original(question);
+    fixture.llm.catalog_check = () => ({
+      document_type: { decision: "existing", id: 2, name: null, quote: "Acme GmbH" },
+    });
+    fixture.fail = (url) =>
+      url.host === "decision.test" && fixture.providerCalls("decision.test").length > 1
+        ? respond({}, 503)
+        : undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await worker.tick();
+      runNow(jobs()[0]);
+    }
+    expect(fixture.providerCalls("cloud.test")).toHaveLength(1);
+    expect(doc().document_type).toBe(2);
+  });
+  it("starts over when the configuration changed", async () => {
+    setup();
+    let checks = 0;
+    fixture.fail = (url) =>
+      url.host === "decision.test" && ++checks > 1 ? respond({}, 503) : undefined;
+    await worker.tick();
+    fixture.fail = undefined;
+    fixture.ctx.config.fields.total = { ignore: true };
+    fixture.llm.document_fields = () => ({ title: "Rechnung" });
+    worker = new Worker({ ...fixture.ctx, configHash: "changed" });
+    runNow(jobs()[0]);
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done", last_error: null }]);
+    expect(doc().custom_fields.some(({ field }) => field === 101)).toBe(false);
+  });
   it("starts over when the text changed", async () => {
     setup();
     fixture.fail = (url) => (url.host === "cloud.test" ? respond({}, 503) : undefined);
     await worker.tick();
-    expect(fixture.providerCalls("jev.test")).toHaveLength(1);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(1);
     fixture.fail = undefined;
     doc().content = "Total 1.234,56 EUR";
     runNow(jobs()[0]);
     await worker.tick();
     expect(jobs()).toMatchObject([{ state: "done" }]);
-    expect(fixture.providerCalls("jev.test")).toHaveLength(3);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(3);
   });
   it("returns only expired running jobs to the queue", () => {
     setup();
@@ -230,6 +306,24 @@ describe("documents without text", () => {
     await worker.tick();
     expect(jobs("ocr").map(({ doc_id }) => doc_id)).toEqual([2, 1]);
     expect(jobs()).toEqual([]);
+  });
+  it("keeps the queue going when Paperless refuses one document", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
+    setup();
+    for (const id of [2, 3]) fixture.docs.set(id, document(id, { content: pending, tags: [99] }));
+    await worker.tick();
+    vi.setSystemTime(new Date("2026-12-01T02:00:00Z"));
+    fixture.fail = (url, init) =>
+      url.pathname.endsWith("/reprocess/") && String(init.body).includes("[2]")
+        ? respond({}, 400)
+        : undefined;
+    fixture.docs.set(4, document(4));
+    await worker.tick();
+    expect(reprocessed()).toEqual([2, 3]);
+    expect(jobs("ocr").map(({ state }) => state)).toEqual(["retry_wait", "running"]);
+    expect(fixture.docs.get(4)?.document_type).toBe(2);
+    await worker.tick();
+    expect(reprocessed()).toHaveLength(2);
   });
   it.each([
     "[OCR blocked: Mistral answered HTTP 422]",

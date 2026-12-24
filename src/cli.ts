@@ -7,7 +7,7 @@ import { PaperlessClient } from "./paperless/client.js";
 import { calibrate } from "./pipeline/calibrate.js";
 import type { Context } from "./pipeline/context.js";
 import { Worker } from "./pipeline/worker.js";
-import { JevClient } from "./providers/jev.js";
+import { DecisionClient } from "./providers/decisions.js";
 import { LlmClient } from "./providers/llm.js";
 import { json, parseJson } from "./util.js";
 import { createApp } from "./web/server.js";
@@ -20,7 +20,7 @@ export function createContext(): Context {
     ...loaded,
     db,
     paperless: new PaperlessClient(config.paperless, secrets.paperlessToken ?? ""),
-    jev: new JevClient(config.jev, secrets.jevApiKey ?? ""),
+    decisions: new DecisionClient(config.decision, secrets.decisionApiKey ?? ""),
     llm: new LlmClient(config.llm, secrets),
   };
 }

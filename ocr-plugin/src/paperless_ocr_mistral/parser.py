@@ -54,14 +54,26 @@ MIME_TYPES = {
 SCORE = 30
 
 
-def _may_replace_text(path: Path) -> bool:
-    """True for a new document, and for a stored one that is still waiting for its text."""
+def _stored_text(path: Path) -> list[str] | None:
+    """The text Paperless has for this file, or None for a new document."""
     if not path.resolve().is_relative_to(Path(settings.ORIGINALS_DIR).resolve()):
-        return True
+        return None
     from documents.models import Document
 
     stored = Document.objects.filter(checksum=compute_checksum(path)).values_list("content")
-    return bool(stored) and all(is_marker(content) for (content,) in stored)
+    return [content for (content,) in stored]
+
+
+def _may_replace_text(path: Path) -> bool:
+    """True for a new document, and for a stored one that is still waiting for its text."""
+    stored = _stored_text(path)
+    return stored is None or (bool(stored) and all(is_marker(content) for content in stored))
+
+
+def _still_waiting(path: Path) -> bool:
+    """True for a stored document that has not received any result yet."""
+    stored = _stored_text(path) or []
+    return any(is_marker(content) and content.strip() != marker(BLANK) for content in stored)
 
 
 class MistralDocumentParser:
@@ -126,6 +138,9 @@ class MistralDocumentParser:
             if not _may_replace_text(path):
                 raise ParseError("Mistral found no text. The existing text stays")
             self._text = marker(BLANK)
+        elif is_marker(self._text):
+            # A page that prints such a line would otherwise be read and paid for every hour.
+            self._text = f"> {self._text}"
         if produce_archive:
             self._build_archive(path, mime_type, source, pages, ocr)
 
@@ -150,7 +165,7 @@ class MistralDocumentParser:
             logger.warning("Could not prepare the file for Mistral (%s)", type(error).__name__)
             raise OcrFailed("the file could not be prepared", final=True) from error
         ledger = Ledger(config.ledger)
-        run = self._reserve(ledger, compute_checksum(path), count, config)
+        run = self._reserve(ledger, path, count, config)
         try:
             pages = client.recognise(sent.read_bytes(), count, config)
         except OcrFailed as error:
@@ -162,8 +177,11 @@ class MistralDocumentParser:
         return source, pages
 
     @staticmethod
-    def _reserve(ledger: Ledger, checksum: str, count: int, config: Config) -> int:
+    def _reserve(ledger: Ledger, path: Path, count: int, config: Config) -> int:
+        checksum = compute_checksum(path)
         try:
+            if _still_waiting(path):
+                ledger.mark_lost(checksum)
             return ledger.reserve(checksum, count, config.pages_per_day)
         except BudgetExhausted as error:
             raise OcrFailed(f"the daily page budget is used up ({error})") from error

@@ -11,15 +11,18 @@ const tabs: [Page, string, string][] = [
   ["einstellungen", "/einstellungen", "Einstellungen"],
 ];
 /** What the last action did. The code comes back in the address after a form was sent. */
-export const notices: Record<string, string> = {
-  gespeichert: "Deine Entscheidung ist gespeichert.",
-  teilweise:
-    "Nicht alles konnte geschrieben werden, weil sich Werte in Paperless geändert haben. Der Rest ist gespeichert.",
-  versuch: "Der neue Versuch ist eingeplant.",
-  abgeschlossen: "Das Dokument bleibt ohne Text.",
-  stapel: "Der Stapel ist eingeplant.",
-  gestoppt: "Der Stapel ist angehalten.",
-  lauf: "Die Verknüpfung startet in der nächsten Minute.",
+export const notices: Record<string, { title: string; text: string; kind?: "warn" }> = {
+  gespeichert: { title: "Gespeichert", text: "Deine Entscheidung ist gespeichert." },
+  teilweise: {
+    title: "Nur teilweise gespeichert",
+    text: "Nicht alles konnte geschrieben werden, weil sich Werte in Paperless geändert haben. Der Rest ist gespeichert.",
+    kind: "warn",
+  },
+  versuch: { title: "Eingeplant", text: "Der neue Versuch startet gleich." },
+  abgeschlossen: { title: "Abgeschlossen", text: "Das Dokument bleibt ohne Text." },
+  stapel: { title: "Eingeplant", text: "Der Stapel startet gleich." },
+  gestoppt: { title: "Angehalten", text: "Was noch nicht begonnen hatte, ist zurückgenommen." },
+  lauf: { title: "Eingeplant", text: "Die Verknüpfung startet in der nächsten Minute." },
 };
 function Tab({ page, shell, active }: { page: (typeof tabs)[number]; shell: Shell; active: Page }) {
   const [key, href, text] = page;
@@ -105,8 +108,8 @@ export function Layout({
               {summary}
             </header>
             {notice && notices[notice] && (
-              <Alert kind="warn" title="Erledigt">
-                {notices[notice]}
+              <Alert kind={notices[notice].kind ?? "ok"} title={notices[notice].title}>
+                {notices[notice].text}
               </Alert>
             )}
             {shell.unavailable && (
@@ -130,5 +133,28 @@ export function Layout({
         </div>
       </body>
     </html>
+  );
+}
+export function ErrorPage({
+  active,
+  shell,
+  message,
+}: {
+  active: Page;
+  shell: Shell;
+  message: string;
+}) {
+  const [, href, name] = tabs.find(([page]) => page === active) ?? tabs[0] ?? ["", "/", ""];
+  return (
+    <Layout
+      title="Nicht gespeichert"
+      active={active}
+      lede="Es wurde nichts verworfen."
+      shell={shell}
+    >
+      <Alert title="Das ging nicht">
+        {message} <a href={href}>Zurück zu {name}</a>
+      </Alert>
+    </Layout>
   );
 }

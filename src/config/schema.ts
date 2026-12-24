@@ -11,6 +11,16 @@ const url = z.url().refine((value) => {
   );
 }, "Use an HTTP(S) URL without credentials, query, or fragment");
 const probability = z.number().min(0).max(1);
+const thresholds = z
+  .object({
+    documentType: probability.default(0.9),
+    correspondent: probability.default(0.9),
+    storagePath: probability.default(0.9),
+    tag: probability.default(0.9),
+    customField: probability.default(0.9),
+    semanticCheck: probability.default(0.9),
+  })
+  .strict();
 const route = z.enum(["cloud", "local"]);
 const model = z.object({ baseUrl: url, model: z.string().min(1) }).strict();
 const fieldRule = z
@@ -32,42 +42,16 @@ export const configSchema = z
         requestTimeoutMs: z.number().int().positive().default(30_000),
       })
       .strict(),
-    jev: z
+    /** The model that chooses among existing values. */
+    decision: z
       .object({
-        apiBaseUrl: url.default("https://api.typesafe.ai/v1/systemone"),
-        model: z.string().default("jev-latest"),
-        thresholds: z
-          .object({
-            documentType: probability.default(0.9),
-            correspondent: probability.default(0.9),
-            storagePath: probability.default(0.9),
-            tag: probability.default(0.9),
-            customField: probability.default(0.9),
-            semanticCheck: probability.default(0.9),
-          })
-          .strict()
-          .default({
-            documentType: 0.9,
-            correspondent: 0.9,
-            storagePath: 0.9,
-            tag: 0.9,
-            customField: 0.9,
-            semanticCheck: 0.9,
-          }),
+        url: url.default("https://openrouter.ai/api/v1/decisions"),
+        model: z.string().min(1).default("google/gemini-decision-2"),
+        /** How sure the model must be. Starting values: `calibrate` shows how often it is right. */
+        thresholds: thresholds.prefault({}),
       })
       .strict()
-      .default({
-        apiBaseUrl: "https://api.typesafe.ai/v1/systemone",
-        model: "jev-latest",
-        thresholds: {
-          documentType: 0.9,
-          correspondent: 0.9,
-          storagePath: 0.9,
-          tag: 0.9,
-          customField: 0.9,
-          semanticCheck: 0.9,
-        },
-      }),
+      .prefault({}),
     llm: z
       .object({
         defaultProvider: route.default("cloud"),

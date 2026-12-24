@@ -7,19 +7,29 @@ import { gate, groundedRange, parseDate, parseMoney, parseUrl } from "../src/pip
 import { ocrState } from "../src/pipeline/ocrState.js";
 import { resolve } from "../src/pipeline/resolve.js";
 import { nearest, normalize, options } from "../src/pipeline/shortlist.js";
-import type { JevQuestion } from "../src/providers/jev.js";
-import { document, Fixture } from "./helpers.js";
+import type { DecisionQuestion } from "../src/providers/decisions.js";
+import { document, Fixture, respond } from "./helpers.js";
 
 let fixture: Fixture;
 afterEach(() => fixture?.close());
 const asked = (index = 0) =>
   Object.values(
-    (fixture.providerCalls("jev.test")[index]?.body as { questions: Record<string, JevQuestion> })
-      .questions,
+    (
+      fixture.providerCalls("decision.test")[index]?.body as {
+        questions: Record<string, DecisionQuestion>;
+      }
+    ).questions,
   );
 const find = (result: Decisions, name: string) => result.fields.find(({ field }) => field === name);
-const isSender = ({ instructions }: JevQuestion) => instructions.startsWith("Who issued");
-const isType = ({ instructions }: JevQuestion) => instructions.startsWith("What type");
+const isSender = ({ instructions }: DecisionQuestion) => instructions.startsWith("Who issued");
+const isType = ({ instructions }: DecisionQuestion) => instructions.startsWith("What type");
+
+const reading = (
+  kind: OpenKind,
+  value: Reading["value"],
+  quote: string | null,
+  field = "custom:x",
+): Reading => ({ field: { field, kind, description: "X", customFieldId: 5 }, value, quote });
 
 describe("OCR state", () => {
   it.each([
@@ -38,10 +48,10 @@ describe("decisions", () => {
       config.fields.category = { description: "Kind of cost", ignore: false };
     });
     fixture.catalog.storage_paths.push({ id: 7, name: "Finance", path: "finance/{{ title }}" });
-    fixture.jev = (question) =>
+    fixture.decide = (question) =>
       question.type === "choice" ? [Object.keys(question.criteria)[0] ?? ""] : 0.99;
     const result = await decide(fixture.ctx, document(), fixture.catalog);
-    expect(fixture.providerCalls("jev.test")).toHaveLength(1);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(1);
     expect(result).toMatchObject({ readable: true, open: [] });
     expect(find(result, "document_type")).toMatchObject({ value: 2, passed: true });
     expect(find(result, "correspondent")).toMatchObject({ value: 1, passed: true });
@@ -71,8 +81,8 @@ describe("decisions", () => {
     ["2", 0.6, { kind: "document_type", guess: 2 }],
   ])("leaves the type open for %s at %s", async (option, confidence, expected) => {
     fixture = new Fixture();
-    const original = fixture.jev;
-    fixture.jev = (question) => (isType(question) ? [option, confidence] : original(question));
+    const original = fixture.decide;
+    fixture.decide = (question) => (isType(question) ? [option, confidence] : original(question));
     const result = await decide(fixture.ctx, document(), fixture.catalog);
     expect(result.open).toEqual([expected]);
     expect(find(result, "document_type")).toBeUndefined();
@@ -80,19 +90,34 @@ describe("decisions", () => {
   it("trusts the type in Paperless and questions a sender only when it is sure", async () => {
     fixture = new Fixture();
     const doc = document(1, { document_type: 2, correspondent: 5 });
-    const original = fixture.jev;
-    fixture.jev = (question) => (isSender(question) ? ["1", 0.6] : original(question));
+    const original = fixture.decide;
+    fixture.decide = (question) => (isSender(question) ? ["1", 0.6] : original(question));
     const unsure = await decide(fixture.ctx, doc, fixture.catalog);
     expect(asked().some(isType)).toBe(false);
     expect(unsure.open).toEqual([]);
     expect(find(unsure, "correspondent")).toBeUndefined();
-    fixture.jev = original;
+    fixture.decide = original;
     expect(find(await decide(fixture.ctx, doc, fixture.catalog), "correspondent")?.value).toBe(1);
+  });
+  it("treats an unanswered question as undecided", async () => {
+    fixture = new Fixture();
+    fixture.fail = (url) =>
+      url.host === "decision.test"
+        ? respond({ model: "m", answers: {}, usage: { input_tokens: 1, output_tokens: 0 } })
+        : undefined;
+    const result = await decide(fixture.ctx, document(), fixture.catalog);
+    expect(result.open).toEqual([{ kind: "document_type" }, { kind: "correspondent" }]);
+    expect(result.fields).toEqual([]);
+    const amount = { ...reading("monetary", "5,00", "Betrag 5,00 EUR") };
+    const [checked] = await gate(fixture.ctx, document(1, { content: "Betrag 5,00 EUR" }), [
+      amount,
+    ]);
+    expect(checked?.passed).toBe(false);
   });
   it("recognises text that is only noise", async () => {
     fixture = new Fixture();
-    const original = fixture.jev;
-    fixture.jev = (question) =>
+    const original = fixture.decide;
+    fixture.decide = (question) =>
       question.instructions.startsWith("Is this text mostly readable") ? 0.02 : original(question);
     expect((await decide(fixture.ctx, document(), fixture.catalog)).readable).toBe(false);
   });
@@ -150,12 +175,20 @@ describe("catalog check", () => {
     const insert = fixture.db.prepare(
       "INSERT INTO proposals(id,entity_kind,dedup_key,payload_json,status,created_at) VALUES(?,'correspondent',?,?,?,'t')",
     );
-    insert.run("a", "new:correspondent:acme shop", JSON.stringify({ createdId: 1 }), "approved");
+    insert.run(
+      "a",
+      "new:correspondent:acme shop gmbh",
+      JSON.stringify({ createdId: 1 }),
+      "approved",
+    );
     insert.run("b", "new:correspondent:werbung", "{}", "rejected" satisfies Proposal["status"]);
     const added = (name: string) => ({
       correspondent: { decision: "new", id: null, name, quote },
     });
     expect((await run(added("ACME Shop GmbH")))[0]).toMatchObject({ value: 1, passed: true });
+    // Another legal form is another company.
+    const other = (await run(added("ACME Shop AG")))[0];
+    expect(other).toMatchObject({ value: "ACME Shop AG", passed: false });
     expect((await run(added("Werbung")))[0]).toMatchObject({ value: null, passed: false });
     expect((await run(added("Erika Muster")))[0]).toMatchObject({ value: null, passed: false });
   });
@@ -197,12 +230,6 @@ describe("extraction request", () => {
   });
 });
 describe("value checks", () => {
-  const reading = (
-    kind: OpenKind,
-    value: Reading["value"],
-    quote: string | null,
-    field = "custom:x",
-  ): Reading => ({ field: { field, kind, description: "X", customFieldId: 5 }, value, quote });
   const run = (item: Reading, content = item.quote ?? "") =>
     gate(fixture.ctx, document(1, { content }), [item]);
 
@@ -214,6 +241,7 @@ describe("value checks", () => {
     ["float", 119, "Summe 119,00", 119],
     ["integer", 1234, "Anzahl 1.234", 1234],
     ["integer", 1234, "Anzahl 91234", null],
+    ["string", "RE-1", "Nummer RE-12", null],
     ["date", "2026-01-02", "Berlin, den 2. Januar 2026", "2026-01-02"],
     ["date", "2026-01-02", "Datum 3.1.2026", null],
     ["date", "2026-01-02", "Nr. 12.1.2026", null],
@@ -238,9 +266,22 @@ describe("value checks", () => {
     expect(await run(reading("string", null, null), "Text")).toEqual([]);
     expect(await run(reading("string", "", ""), "Text")).toEqual([]);
   });
+  it("does not accept a passage that cuts a number", async () => {
+    fixture = new Fixture();
+    const cut = [
+      [345, "345", "Units: 12345"],
+      [345, "345", "Saldo -345"],
+      [345, "345", "Summe 12.345"],
+      [12, "Menge 12", "Menge 12,5"],
+    ] as const;
+    for (const [value, quote, content] of cut)
+      expect((await run(reading("integer", value, quote), content))[0]?.passed).toBe(false);
+    const again = await run(reading("integer", 345, "345"), "Nr. 12345, Menge 345.");
+    expect(again[0]?.passed).toBe(true);
+  });
   it("asks once whether dates and amounts mean the right thing", async () => {
     fixture = new Fixture();
-    fixture.jev = (question) => (question.instructions.includes('"2026-11-01"') ? 0.1 : 0.99);
+    fixture.decide = (question) => (question.instructions.includes('"2026-11-01"') ? 0.1 : 0.99);
     const content = "Rechnung vom 01.11.2026, Betrag 5,00 EUR, Nr. RE-1";
     const result = await gate(fixture.ctx, document(1, { content }), [
       { field: createdField, value: "2026-11-01", quote: "Rechnung vom 01.11.2026" },
@@ -248,8 +289,14 @@ describe("value checks", () => {
       reading("string", "RE-1", "Nr. RE-1"),
     ]);
     expect(result.map(({ passed }) => passed)).toEqual([false, true, true]);
-    expect(fixture.providerCalls("jev.test")).toHaveLength(1);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(1);
     expect(asked()).toHaveLength(2);
+  });
+  it("checks the meaning of every date", async () => {
+    fixture = new Fixture();
+    fixture.decide = () => 0.1;
+    const due = reading("date", "2026-11-01", "Zahlbar bis 01.11.2026");
+    expect((await run(due))[0]?.passed).toBe(false);
   });
   it("rejects an issue date after the import", async () => {
     fixture = new Fixture();

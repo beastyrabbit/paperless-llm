@@ -1,5 +1,5 @@
 import type { PaperlessDocument } from "../paperless/client.js";
-import type { JevQuestion } from "../providers/jev.js";
+import type { DecisionQuestion } from "../providers/decisions.js";
 import type { Candidate, Context } from "./context.js";
 import type { Reading } from "./extract.js";
 import type { OpenField } from "./fields.js";
@@ -28,10 +28,21 @@ function plain(text: string) {
   }
   return { value, origin };
 }
+/** True if the passage starts or ends inside a number, like 345 in 12345 or in -345. */
+function cutsNumber(text: string, start: number, end: number) {
+  const before = text.slice(Math.max(0, start - 2), start);
+  const after = text.slice(end, end + 2);
+  return (
+    (/\d/.test(text[start] ?? "") && /(?:\d|\d[.,]|(?:^|\s)[-+])$/.test(before)) ||
+    (/\d/.test(text[end - 1] ?? "") && /^(?:\d|[.,]\d)/.test(after))
+  );
+}
 export function groundedRange(text: string, quote: string): { start: number; end: number } | null {
   const source = plain(text);
   const needle = plain(quote).value;
-  const index = needle ? source.value.indexOf(needle) : -1;
+  let index = needle ? source.value.indexOf(needle) : -1;
+  while (index !== -1 && cutsNumber(source.value, index, index + needle.length))
+    index = source.value.indexOf(needle, index + 1);
   if (index === -1) return null;
   const last = source.origin[index + needle.length - 1] ?? 0;
   return { start: source.origin[index] ?? 0, end: last + 1 };
@@ -141,10 +152,20 @@ const bareUrl = (url: string) =>
     .toLowerCase()
     .replace(/^https?:\/\//, "")
     .replace(/[.,;:/]{1,9}$/, "");
+/** Whether the text contains the value as a whole, not RE-1 because it contains RE-12. */
+function containsWord(text: string, value: string) {
+  const joined = (left = "", right = "") =>
+    /[\p{L}\p{N}]/u.test(left) && /[\p{L}\p{N}]/u.test(right);
+  for (let index = text.indexOf(value); index !== -1; index = text.indexOf(value, index + 1)) {
+    const end = index + value.length;
+    if (!joined(text[index - 1], text[index]) && !joined(text[end - 1], text[end])) return true;
+  }
+  return false;
+}
 function valueInQuote(value: unknown, kind: OpenField["kind"], quote: string): boolean {
   switch (kind) {
     case "string":
-      return lower(quote).includes(lower(String(value)));
+      return containsWord(lower(quote), lower(String(value)));
     case "longtext":
       return String(value)
         .split("\n")
@@ -168,7 +189,7 @@ function check(doc: PaperlessDocument, { field, value, quote }: Reading): Candid
     valueInQuote: Boolean(quote && parsed !== null && valueInQuote(parsed, field.kind, quote)),
   };
   // A document cannot be issued after it was filed.
-  if (field.field === "created" && String(parsed) > doc.added.slice(0, 10)) {
+  if (field.field === "created" && parsed !== null && String(parsed) > doc.added.slice(0, 10)) {
     checks.typeValid = false;
     checks.reason = "Date is later than the import";
   }
@@ -181,8 +202,8 @@ function check(doc: PaperlessDocument, { field, value, quote }: Reading): Candid
   };
 }
 /** Fields for which a document often contains several values that look right. */
-function meaningQuestion({ field }: Reading, value: unknown): JevQuestion | undefined {
-  if (!["monetary", "float"].includes(field.kind) && field.field !== "created") return;
+function meaningQuestion({ field }: Reading, value: unknown): DecisionQuestion | undefined {
+  if (!["monetary", "float", "date"].includes(field.kind)) return;
   return {
     type: "noul",
     instructions: `${field.description}. Is ${JSON.stringify(value)} the right value for this in the document, and not another date or amount?`,
@@ -204,11 +225,12 @@ export async function gate(
     }),
   );
   if (!Object.keys(questions).length) return candidates;
-  const answers = await ctx.jev.decide(doc.content, questions);
-  const threshold = ctx.config.jev.thresholds.semanticCheck;
+  const answers = await ctx.decisions.decide(doc.content, questions);
+  const threshold = ctx.config.decision.thresholds.semanticCheck;
   return candidates.map((candidate, index) => {
-    const answer = answers[`q${index}`];
-    if (!answer) return candidate;
+    if (!(`q${index}` in questions)) return candidate;
+    // No answer is no confirmation.
+    const answer = answers[`q${index}`] ?? { value: "no", confidence: 0 };
     const value = answer.value === "yes";
     return {
       ...candidate,

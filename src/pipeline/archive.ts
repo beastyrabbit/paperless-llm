@@ -50,6 +50,34 @@ export async function syncArchive(ctx: Context, maxAgeMs = SYNC_EVERY_MS) {
       );
     write(ctx, "archive_synced", now());
   })();
+  // An empty list is more likely a missing permission than an empty archive.
+  if (documents.length) await forgetDeleted(ctx);
+}
+
+/** Nobody can decide about a document that was deleted in Paperless. */
+async function forgetDeleted(ctx: Context) {
+  const missing = ctx.db
+    .prepare(
+      `SELECT doc_id FROM changes WHERE status IN ('staged','failed') AND doc_id NOT IN (SELECT id FROM documents)
+        UNION SELECT doc_id FROM jobs WHERE doc_id<>0 AND state IN ('queued','retry_wait','waiting','failed')
+        AND doc_id NOT IN (SELECT id FROM documents)`,
+    )
+    .pluck()
+    .all() as number[];
+  for (const docId of missing) {
+    // The list may be older than the document, so only a clear answer counts.
+    if (await ctx.paperless.findDocument(docId)) continue;
+    ctx.db.transaction(() => {
+      ctx.db
+        .prepare(
+          "UPDATE changes SET status='rejected' WHERE doc_id=? AND status IN ('staged','failed')",
+        )
+        .run(docId);
+      ctx.db
+        .prepare("DELETE FROM jobs WHERE doc_id=? AND state NOT IN ('running','done')")
+        .run(docId);
+    })();
+  }
 }
 
 export type Standing = "fertig" | "dir" | "laeuft" | "text" | "fehler" | "offen";
@@ -93,12 +121,13 @@ export function countStandings(ctx: Context): Record<Standing, number> {
 }
 export function findDocuments(
   ctx: Context,
-  filter: { standing?: Standing; query?: string; limit: number },
+  filter: { standing?: Standing; query?: string; id?: number; limit: number },
 ) {
   const query = filter.query?.trim() ?? "";
   return ctx.db
     .prepare(
       `SELECT * FROM (${DOCUMENTS}) WHERE (@standing='' AND standing<>'offen' OR standing=@standing)
+        AND (@only IS NULL OR id=@only)
         AND (@query='' OR id=@id OR instr(lower(title),lower(@query))>0 OR instr(lower(coalesce(correspondent,'')),lower(@query))>0)
         ORDER BY CASE standing WHEN 'fehler' THEN 0 WHEN 'text' THEN 1 WHEN 'laeuft' THEN 2 WHEN 'dir' THEN 3 ELSE 4 END, added DESC
         LIMIT @limit`,
@@ -107,6 +136,7 @@ export function findDocuments(
       standing: filter.standing ?? "",
       query,
       id: /^\d+$/.test(query) ? Number(query) : -1,
+      only: filter.id ?? null,
       limit: filter.limit,
     }) as ArchiveDocument[];
 }

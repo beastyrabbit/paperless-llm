@@ -1,7 +1,7 @@
 import { getJob, type Job, updateJob } from "../db/store.js";
 import type { Catalog, PaperlessDocument } from "../paperless/client.js";
 import { json, parseJson, sha256 } from "../util.js";
-import { applyCandidates, heldChanges, NAMED, settleTags } from "./apply.js";
+import { applyCandidates, heldChanges, humanOwned, NAMED, settleTags } from "./apply.js";
 import type { Candidate, Context } from "./context.js";
 import { type Decisions, decide, decideTypeFields, type NamedKind } from "./decide.js";
 import { createdField, type Extraction, extract } from "./extract.js";
@@ -13,12 +13,13 @@ import { resolve } from "./resolve.js";
 
 /** Finished steps. A retry continues after the last one and pays for nothing twice. */
 interface Progress {
-  contentHash?: string;
+  /** Text and configuration the steps are based on. */
+  basis?: string;
   decisions?: Decisions;
   resolved?: Candidate[];
   choicesApplied?: boolean;
-  extraction?: Extraction;
-  read?: Candidate[];
+  /** Steps that depend on the settled type. */
+  typed?: { type?: string; choices?: Candidate[]; extraction?: Extraction; read?: Candidate[] };
 }
 export class UnreadableText extends Error {
   constructor() {
@@ -32,7 +33,7 @@ function withAccounting(ctx: Context, job: Job): Context {
   };
   return {
     ...ctx,
-    jev: ctx.jev.withAccounting(account("jev")),
+    decisions: ctx.decisions.withAccounting(account("decision")),
     llm: ctx.llm.withAccounting(account("llm")),
   };
 }
@@ -48,17 +49,8 @@ async function choose(
   save();
   const { readable, fields, open, asked } = progress.decisions;
   if (!readable) throw new UnreadableText();
-  if (!progress.resolved) {
-    const resolved = await resolve(ctx, doc, catalog, open);
-    const type = [...fields, ...resolved].find(
-      ({ field, passed }) => field === "document_type" && passed,
-    );
-    const name = catalog.document_types.find(({ id }) => id === type?.value)?.name;
-    progress.resolved = name
-      ? [...resolved, ...(await decideTypeFields(ctx, doc, catalog, name))]
-      : resolved;
-    save();
-  }
+  progress.resolved ??= await resolve(ctx, doc, catalog, open);
+  save();
   await applyCandidates(ctx, doc.id, [...fields, ...progress.resolved], asked);
   progress.choicesApplied = true;
   save();
@@ -73,16 +65,26 @@ async function read(
 ) {
   const type = catalog.document_types.find(({ id }) => id === doc.document_type)?.name;
   const correspondent = catalog.correspondents.find(({ id }) => id === doc.correspondent)?.name;
-  progress.extraction ??= await extract(ctx, doc, catalog, { type, correspondent });
+  const typed = progress.typed?.type === type && progress.typed ? progress.typed : { type };
+  progress.typed = typed;
+  // Fields limited to this type could not be asked about before the type was known.
+  if (type && type !== progress.decisions?.type) {
+    typed.choices ??= await decideTypeFields(ctx, doc, catalog, type);
+    save();
+    await applyCandidates(ctx, doc.id, typed.choices);
+  }
+  typed.extraction ??= await extract(ctx, doc, catalog, { type, correspondent });
   save();
-  progress.read ??= await gate(ctx, doc, progress.extraction.readings);
+  typed.read ??= await gate(ctx, doc, typed.extraction.readings);
   save();
-  const title = progress.extraction.title?.trim().slice(0, 128);
-  const titles: Candidate[] = title ? [{ field: "title", value: title, passed: true }] : [];
+  const title = typed.extraction.title?.trim().slice(0, 128);
+  const proposed: Candidate = { field: "title", value: title, passed: true };
+  // Every title differs from one a person wrote. Asking about each of them helps nobody.
+  const titles = title && !humanOwned(ctx, doc, proposed) ? [proposed] : [];
   await applyCandidates(
     ctx,
     doc.id,
-    [...progress.read, ...titles],
+    [...typed.read, ...titles],
     ["title", createdField.field, ...openFields(ctx.config, catalog, type).map((o) => o.field)],
   );
 }
@@ -104,13 +106,13 @@ export async function metadata(base: Context, job: Job) {
     });
   if (ocrState(doc.content).state !== "ready") {
     // The OCR queue asks for the text and wakes this job when it is there.
-    recordMissingText(ctx, doc);
+    recordMissingText(ctx, doc, true);
     updateJob(ctx.db, job.id, { next_attempt_at: new Date(Date.now() + 3_600_000).toISOString() });
     return finish("retry_wait", "Wartet auf Text");
   }
-  const contentHash = sha256(doc.content);
+  const basis = sha256(`${ctx.configHash}\n${doc.content}`);
   const saved = parseJson<Progress>(getJob(ctx.db, job.id)?.response_json ?? null, {});
-  const progress = saved.contentHash === contentHash ? saved : { contentHash };
+  const progress = saved.basis === basis ? saved : { basis };
   const save = () => updateJob(ctx.db, job.id, { response_json: json(progress) });
   const catalog = await ctx.paperless.catalog();
   if (!progress.choicesApplied) {

@@ -1063,6 +1063,10 @@
     color: #fff;
     background: var(--ink);
   }
+  .seg input:disabled + span {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
   .seg input:focus-visible + span {
     outline: 3px solid var(--blue);
     outline-offset: -3px;
@@ -1107,6 +1111,10 @@
     background: var(--red-tint);
     border-left-color: var(--red);
   }
+  .alert-ok {
+    background: var(--green-tint);
+    border-left-color: var(--green);
+  }
   .alert-warn {
     background: var(--ochre-tint);
     border-left-color: var(--ochre-mark);
@@ -1136,6 +1144,21 @@
     }
     .field {
       grid-template-columns: minmax(0, 1fr);
+    }
+    /* The passage comes before the decision about it. */
+    .field-decide,
+    .proposal-two > .proposal-what {
+      display: contents;
+    }
+    .field > .excerpt,
+    .proposal-two > .excerpt {
+      order: 1;
+    }
+    .field-decide > .filter,
+    .field-decide > fieldset,
+    .field-decide > .checks,
+    .proposal-form {
+      order: 2;
     }
     .choice {
       grid-template-columns: auto minmax(0, 1fr);
@@ -1448,6 +1471,11 @@
   .steps > .s-fail {
     border-color: var(--red);
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 4l8 8M12 4l-8 8' fill='none' stroke='%23b3202a' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E");
+  }
+  .state-line > .step-of {
+    display: block;
+    margin-top: var(--s1);
+    font-weight: 400;
   }
   .step-of {
     color: var(--ink-3);

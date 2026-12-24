@@ -443,6 +443,25 @@ def test_reprocessing_finishes_or_updates_a_waiting_document(
         assert LINES[1] in parser.get_text()
 
 
+def test_result_that_never_reached_paperless_is_not_paid_for_every_hour(
+    scan: Path, mistral: Mistral, stored
+) -> None:
+    path = stored(scan, "[OCR pending: gestern]")
+    for expected in (LINES[1], "the last attempt broke off"):
+        # Paperless fails while saving, so the marker is still there the next time.
+        with MistralDocumentParser() as parser:
+            parser.parse(path, PDF)
+            assert expected in parser.get_text()
+    assert len(mistral.requests) == 1
+
+
+def test_document_that_looks_like_a_marker_is_finished(scan: Path, mistral: Mistral) -> None:
+    mistral.respond = lambda: mistral.pages(["[OCR pending: x]"], [""])
+    with MistralDocumentParser() as parser:
+        parser.parse(scan, PDF)
+        assert parser.get_text() == "> [OCR pending: x]"
+
+
 def test_possibly_charged_attempts_wait_longer_and_end(
     scan: Path, mistral: Mistral, monkeypatch: pytest.MonkeyPatch
 ) -> None:

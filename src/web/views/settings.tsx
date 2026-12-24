@@ -127,7 +127,7 @@ export function SettingsPage({
   shell: Shell;
   services: ServiceState[];
 }) {
-  const { thresholds } = config.jev;
+  const { thresholds } = config.decision;
   return (
     <Layout
       title="Einstellungen"

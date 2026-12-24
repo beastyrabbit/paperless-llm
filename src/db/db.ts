@@ -18,6 +18,22 @@ export function openDb(path = "./data/paperless.db"): DB {
   }
   return db;
 }
+/**
+ * Version 1.0.0 replaced the text Paperless had read by itself. Without its queue the service would
+ * take that text for the one from Mistral.
+ */
+function refuseUnfinishedOcr(db: DB) {
+  const waiting = db
+    .prepare(
+      "SELECT count(*) FROM sources WHERE ocr_status IN ('discovered','running','result_saved','pending_write')",
+    )
+    .pluck()
+    .get();
+  if (waiting)
+    throw new Error(
+      `${waiting} documents still wait for OCR in version 1.0.0. Let it finish them before the upgrade. Nothing was changed.`,
+    );
+}
 export function migrate(db: DB, directory = new URL("./migrations/", import.meta.url)) {
   const files = readdirSync(directory)
     .filter((file) => /^\d+_.+\.sql$/.test(file))
@@ -28,6 +44,7 @@ export function migrate(db: DB, directory = new URL("./migrations/", import.meta
   for (const file of files) {
     const version = Number(file.split("_")[0]);
     if (version <= current) continue;
+    if (version === 3) refuseUnfinishedOcr(db);
     db.transaction(() => {
       db.exec(readFileSync(new URL(file, directory), "utf8"));
       db.pragma(`user_version = ${version}`);

@@ -82,7 +82,7 @@ export function Alert({
 }: {
   title: string;
   children: Child;
-  kind?: "error" | "warn";
+  kind?: "error" | "warn" | "ok";
 }) {
   return (
     <div class={`alert alert-${kind} alert-page`} role={kind === "error" ? "alert" : "status"}>

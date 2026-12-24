@@ -1,6 +1,6 @@
 import { type Change, type Proposal, propose, recordChange } from "../db/store.js";
 import type { DocumentPatch, PaperlessDocument } from "../paperless/client.js";
-import { empty, equal, json, now, parseJson } from "../util.js";
+import { empty, equal, HttpError, json, now, parseJson } from "../util.js";
 import type { Candidate, Context } from "./context.js";
 import type { NamedKind } from "./decide.js";
 import { proposalKey } from "./resolve.js";
@@ -61,16 +61,16 @@ function isImportDefault(doc: PaperlessDocument, field: string, current: unknown
 }
 export function humanOwned(ctx: Context, doc: PaperlessDocument, field: Candidate) {
   const current = fieldValue(doc, field.field, field.checks);
-  if (empty(current)) return false;
-  // Tags are compared one by one. A tag that is not set is nobody's decision.
-  if (isTag(field.field) && current === false) return false;
   const last = ctx.db
     .prepare(
       "SELECT * FROM changes WHERE doc_id=? AND field_name=? AND status='applied' AND verified_at IS NOT NULL ORDER BY applied_at DESC, rowid DESC LIMIT 1",
     )
     .get(doc.id, field.field) as Change | undefined;
-  if (!last) return !isImportDefault(doc, field.field, current);
+  // Tags are compared one by one. A tag that was never set is nobody's decision.
+  const unset = empty(current) || (isTag(field.field) && current === false);
+  if (!last) return !unset && !isImportDefault(doc, field.field, current);
   // A value someone approved in review is their decision, even though this service wrote it.
+  // So is removing a value this service had written.
   return !equal(current, proposedOf(last)) || checksOf(last).approved === true;
 }
 
@@ -199,17 +199,33 @@ function stage(ctx: Context, doc: PaperlessDocument, field: Candidate, conflict:
       "SELECT * FROM changes WHERE doc_id=? AND field_name=? AND proposed_value_json=? AND status='staged'",
     )
     .get(doc.id, field.field, json(field.value ?? null)) as Change | undefined;
-  if (existing) return existing;
-  const changeId = recordChange(ctx.db, {
-    docId: doc.id,
-    field: field.field,
-    original: fieldValue(doc, field.field, field.checks),
-    proposed: field.value,
-    proposalId: proposal?.id,
-    evidence: field.evidenceQuote,
-    confidence: field.confidence,
-    checks: { ...field.checks, candidatePassed: field.passed, humanConflict: conflict },
-  });
+  const original = fieldValue(doc, field.field, field.checks);
+  const checks = { ...field.checks, candidatePassed: field.passed, humanConflict: conflict };
+  if (existing)
+    ctx.db
+      .prepare(
+        "UPDATE changes SET original_value_json=?,evidence_quote=?,confidence=?,check_results_json=?,proposal_id=? WHERE id=?",
+      )
+      .run(
+        json(original),
+        field.evidenceQuote ?? null,
+        field.confidence ?? null,
+        json(checks),
+        proposal?.id ?? null,
+        existing.id,
+      );
+  const changeId =
+    existing?.id ??
+    recordChange(ctx.db, {
+      docId: doc.id,
+      field: field.field,
+      original,
+      proposed: field.value,
+      proposalId: proposal?.id,
+      evidence: field.evidenceQuote,
+      confidence: field.confidence,
+      checks,
+    });
   return ctx.db.prepare("SELECT * FROM changes WHERE id=?").get(changeId) as Change;
 }
 /**
@@ -269,9 +285,7 @@ async function afterReview(ctx: Context, docId: number) {
   if (!resumed) await settleTags(ctx, docId);
 }
 export async function approveReview(ctx: Context, docId: number, selected?: string[]) {
-  const chosen = heldChanges(ctx, docId).filter(
-    ({ id, status }) => status === "staged" && (!selected || selected.includes(id)),
-  );
+  const chosen = heldChanges(ctx, docId).filter(({ id }) => !selected || selected.includes(id));
   const result = await applyChanges(ctx, docId, chosen, true);
   await afterReview(ctx, docId);
   return result;
@@ -316,7 +330,7 @@ async function chosenEntity(ctx: Context, proposal: Proposal, name: string, mapp
   }
   // It may exist by now, for example after a crash between creating it and saving that here.
   return (
-    catalog.find((entry) => normalize(entry.name) === normalize(name)) ??
+    catalog.find((entry) => normalize(entry.name, true) === normalize(name, true)) ??
     (await ctx.paperless.createEntity(proposal.entity_kind, name))
   );
 }
@@ -331,7 +345,18 @@ export async function rejectProposal(ctx: Context, proposalId: string) {
       .prepare("UPDATE changes SET status='rejected' WHERE proposal_id=? AND status='staged'")
       .run(proposalId);
   })();
-  for (const { doc_id } of changes) await afterReview(ctx, Number(doc_id));
+  await forEachDocument(changes, ({ doc_id }) => afterReview(ctx, Number(doc_id)));
+}
+/** A document that was deleted or cannot be written does not keep the others from continuing. */
+async function forEachDocument(changes: Change[], action: (change: Change) => Promise<unknown>) {
+  const errors: unknown[] = [];
+  for (const change of changes)
+    try {
+      await action(change);
+    } catch (error) {
+      if (!(error instanceof HttpError && error.status === 404)) errors.push(error);
+    }
+  if (errors.length) throw errors[0];
 }
 /** Creates the proposed name, or uses an existing entry instead, for every waiting document. */
 export async function acceptProposal(ctx: Context, proposalId: string, mappedId?: number) {
@@ -353,6 +378,6 @@ export async function acceptProposal(ctx: Context, proposalId: string, mappedId?
         change.id,
       );
   })();
-  for (const { id, doc_id } of changes) await approveReview(ctx, Number(doc_id), [id]);
+  await forEachDocument(changes, ({ id, doc_id }) => approveReview(ctx, Number(doc_id), [id]));
   return { resolved: changes.length };
 }

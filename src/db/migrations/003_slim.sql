@@ -5,6 +5,12 @@ DELETE FROM changes WHERE kind='entity_create'
   OR (kind='consolidation_merge' AND (doc_id IS NULL OR status<>'applied'));
 UPDATE changes SET proposal_id=NULL WHERE kind='consolidation_merge';
 DELETE FROM proposals WHERE proposal_kind='merge';
+-- New tags are no longer proposed, and nothing could apply an old proposal.
+DELETE FROM changes WHERE status='staged'
+  AND proposal_id IN (SELECT id FROM proposals WHERE entity_kind='tag' AND status='pending');
+UPDATE changes SET proposal_id=NULL
+  WHERE proposal_id IN (SELECT id FROM proposals WHERE entity_kind='tag' AND status='pending');
+DELETE FROM proposals WHERE entity_kind='tag' AND status='pending';
 DROP INDEX changes_batch;
 ALTER TABLE changes DROP COLUMN batch_id;
 ALTER TABLE changes DROP COLUMN kind;
@@ -32,11 +38,12 @@ CREATE TABLE jobs (
   last_error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  failures INTEGER NOT NULL DEFAULT 0
+  failures INTEGER NOT NULL DEFAULT 0,
+  tag_left INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO jobs SELECT id,idempotency_key,doc_id,stage,state,attempts,lease_owner,
   lease_expires_at,next_attempt_at,response_json,usage_json,config_hash,last_error,
-  created_at,updated_at,0 FROM jobs_v2 WHERE stage='metadata' AND state<>'uncertain';
+  created_at,updated_at,0,0 FROM jobs_v2 WHERE stage='metadata' AND state<>'uncertain';
 DROP TABLE jobs_v2;
 CREATE INDEX jobs_ready ON jobs(state, next_attempt_at, lease_expires_at);
 -- What the archive looks like, so that pages work while Paperless is unreachable.

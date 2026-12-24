@@ -9,7 +9,7 @@ import {
   type PaperlessDocument,
 } from "../src/paperless/client.js";
 import type { Context } from "../src/pipeline/context.js";
-import { JevClient, type JevQuestion } from "../src/providers/jev.js";
+import { DecisionClient, type DecisionQuestion } from "../src/providers/decisions.js";
 import { LlmClient } from "../src/providers/llm.js";
 
 export const respond = (body: unknown, status = 200) =>
@@ -26,7 +26,7 @@ export function testConfig(edit?: (config: Config) => void) {
       cloud: { baseUrl: "http://cloud.test/v1", model: "fixture" },
       local: { baseUrl: "http://local.test/v1", model: "fixture-local" },
     },
-    jev: { apiBaseUrl: "http://jev.test/v1/systemone" },
+    decision: { url: "http://decision.test/v1/decisions" },
   });
   edit?.(config);
   return parseConfig(config);
@@ -46,8 +46,8 @@ export function document(id = 1, values: Partial<PaperlessDocument> = {}): Paper
     ...values,
   });
 }
-interface JevRequest {
-  questions: Record<string, JevQuestion>;
+interface DecisionRequest {
+  questions: Record<string, DecisionQuestion>;
 }
 interface LlmRequest {
   messages: { content: string }[];
@@ -101,7 +101,9 @@ export class Fixture {
   private nextTaskId = 1;
   fail?: (url: URL, init: RequestInit) => Response | undefined;
   /** Answers one question of the decision model: how sure it is of yes, or of which option. */
-  jev: (question: JevQuestion) => number | [option: string, confidence?: number] = (question) => {
+  decide: (question: DecisionQuestion) => number | [option: string, confidence?: number] = (
+    question,
+  ) => {
     if (question.type === "choice") return [Object.keys(question.criteria)[0] ?? ""];
     return question.instructions.startsWith("Does the tag") ? 0.01 : 0.99;
   };
@@ -118,7 +120,7 @@ export class Fixture {
     this.calls.push({ url, method, body });
     const failure = this.fail?.(url, init);
     if (failure) return failure;
-    if (url.host === "jev.test") return respond(this.answerJev(body as JevRequest));
+    if (url.host === "decision.test") return respond(this.answerDecisions(body as DecisionRequest));
     if (url.host === "cloud.test" || url.host === "local.test")
       return respond(this.answerLlm(body as LlmRequest));
     if (url.host !== "paperless.test") throw new Error(`Unexpected mocked host ${url.host}`);
@@ -206,15 +208,15 @@ export class Fixture {
     }
     throw new Error(`Unexpected mock endpoint ${method} ${path}`);
   });
-  private answerJev({ questions }: JevRequest) {
-    const answer = (question: JevQuestion) => {
-      const given = this.jev(question);
+  private answerDecisions({ questions }: DecisionRequest) {
+    const answer = (question: DecisionQuestion) => {
+      const given = this.decide(question);
       return Array.isArray(given)
         ? { type: "choice", choice: given[0], confidence: given[1] ?? 0.99 }
         : { type: "noul", noul: given };
     };
     return {
-      model: "jev-latest",
+      model: "google/gemini-decision-2",
       answers: Object.fromEntries(
         Object.entries(questions).map(([name, question]) => [name, answer(question)]),
       ),
@@ -250,7 +252,7 @@ export class Fixture {
       ...loaded,
       db: this.db,
       paperless: new PaperlessClient(loaded.config.paperless, "fixture-token", this.request),
-      jev: new JevClient(loaded.config.jev, "fixture-jev", this.request),
+      decisions: new DecisionClient(loaded.config.decision, "fixture-decision", this.request),
       llm: new LlmClient(loaded.config.llm, { llmApiKey: "fixture-llm" }, this.request),
     };
   }

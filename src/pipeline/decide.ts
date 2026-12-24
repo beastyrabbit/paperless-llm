@@ -1,5 +1,5 @@
 import type { Catalog, Entity, PaperlessDocument } from "../paperless/client.js";
-import type { Decision, JevQuestion } from "../providers/jev.js";
+import type { Decision, DecisionQuestion } from "../providers/decisions.js";
 import type { Candidate, Context } from "./context.js";
 import { customFields, describe } from "./fields.js";
 import { normalize, options } from "./shortlist.js";
@@ -19,19 +19,21 @@ export interface Decisions {
   open: OpenChoice[];
   /** Every field a question was asked about. */
   asked: string[];
+  /** The type that decided which custom fields were asked about. */
+  type?: string;
 }
 interface Question {
   field: string;
-  question: JevQuestion;
+  question: DecisionQuestion;
   /** Turns the answer into a candidate, or reports that nothing existing fits. */
-  read(answer: Decision): Candidate | OpenChoice | undefined;
+  read(answer?: Decision): Candidate | OpenChoice | undefined;
 }
 const isOpen = (result: Candidate | OpenChoice): result is OpenChoice => "kind" in result;
 
 const choice = (
   instructions: string,
   entries: { id: string | number; label: string }[],
-): JevQuestion => ({
+): DecisionQuestion => ({
   type: "choice",
   instructions,
   criteria: Object.fromEntries([
@@ -55,20 +57,20 @@ function namedQuestion(ctx: Context, doc: PaperlessDocument, kind: NamedKind, en
         (owners.length ? ` The recipient is usually ${owners.join(" or ")}.` : "") +
         " Prefer the unclear option over guessing.";
   const threshold =
-    ctx.config.jev.thresholds[kind === "document_type" ? "documentType" : "correspondent"];
+    ctx.config.decision.thresholds[kind === "document_type" ? "documentType" : "correspondent"];
   return {
     field: kind,
     question: choice(instructions, options(doc.content, entities).map(label)),
-    read(answer: Decision): Candidate | OpenChoice | undefined {
-      const entity = entities.find(({ id }) => String(id) === answer.value);
-      const passed = Boolean(entity) && answer.confidence >= threshold;
+    read(answer?: Decision): Candidate | OpenChoice | undefined {
+      const entity = entities.find(({ id }) => String(id) === answer?.value);
+      const passed = Boolean(entity && answer && answer.confidence >= threshold);
       // A value Paperless already has stays, unless the model is sure of another one.
       if (!passed) return doc[kind] === null ? { kind, guess: entity?.id } : undefined;
       return {
         field: kind,
         value: entity?.id,
         passed,
-        confidence: answer.confidence,
+        confidence: answer?.confidence,
         checks: { displayValue: entity?.name, threshold },
       };
     },
@@ -86,8 +88,9 @@ function closedQuestion(
     field,
     question: choice(instructions, entries),
     read(answer) {
-      const entry = entries.find(({ id }) => String(id) === answer.value);
+      const entry = entries.find(({ id }) => String(id) === answer?.value);
       return (
+        answer &&
         entry && {
           field,
           value: entry.id,
@@ -110,7 +113,7 @@ function yesNoQuestion(
     question: { type: "noul", instructions },
     read(answer) {
       // "No" is the normal case for most documents and nothing to write or to review.
-      if (answer.value !== "yes" || answer.confidence < threshold) return;
+      if (answer?.value !== "yes" || answer.confidence < threshold) return;
       return {
         field,
         value: true,
@@ -131,13 +134,13 @@ function tagQuestions(ctx: Context, doc: PaperlessDocument, catalog: Catalog) {
       return yesNoQuestion(
         `tag:${tag.name}`,
         `Does the tag "${tag.name}" clearly apply to this document?${meaning}`,
-        ctx.config.jev.thresholds.tag,
+        ctx.config.decision.thresholds.tag,
         { tagId: tag.id },
       );
     });
 }
 function customQuestions(ctx: Context, doc: PaperlessDocument, catalog: Catalog, type?: string) {
-  const threshold = ctx.config.jev.thresholds.customField;
+  const threshold = ctx.config.decision.thresholds.customField;
   return customFields(ctx.config, catalog, type).flatMap((entity): Question[] => {
     const field = `custom:${entity.name}`;
     const checks = { customFieldId: entity.id };
@@ -180,10 +183,10 @@ export async function decide(
         catalog.storage_paths
           .slice(0, 253)
           .map(({ id, name, path }) => ({ id, label: `${name} (${path ?? "no path"})` })),
-        ctx.config.jev.thresholds.storagePath,
+        ctx.config.decision.thresholds.storagePath,
       ),
     );
-  const answers = await ctx.jev.decide(doc.content, {
+  const answers = await ctx.decisions.decide(doc.content, {
     readable: {
       type: "noul",
       instructions:
@@ -191,16 +194,14 @@ export async function decide(
     },
     ...Object.fromEntries(questions.map(({ question }, index) => [`q${index}`, question])),
   });
-  const results = questions.flatMap(({ read }, index) => {
-    const answer = answers[`q${index}`];
-    return (answer && read(answer)) ?? [];
-  });
+  const results = questions.flatMap(({ read }, index) => read(answers[`q${index}`]) ?? []);
   const readable = answers.readable;
   return {
     readable: !(readable?.value === "no" && readable.confidence >= 0.9),
     fields: results.filter((result): result is Candidate => !isOpen(result)),
     open: results.filter(isOpen),
     asked: questions.map(({ field }) => field),
+    type: type?.name,
   };
 }
 /** Choice fields that belong to a document type found after the first request. */
@@ -218,12 +219,11 @@ export async function decideTypeFields(
     type,
   );
   if (!questions.length) return [];
-  const answers = await ctx.jev.decide(
+  const answers = await ctx.decisions.decide(
     doc.content,
     Object.fromEntries(questions.map(({ question }, index) => [`q${index}`, question])),
   );
-  return questions.flatMap(({ read }, index) => {
-    const answer = answers[`q${index}`];
-    return ((answer && read(answer)) as Candidate | undefined) ?? [];
-  });
+  return questions.flatMap(
+    ({ read }, index) => (read(answers[`q${index}`]) as Candidate | undefined) ?? [],
+  );
 }
