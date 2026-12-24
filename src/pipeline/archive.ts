@@ -99,7 +99,7 @@ async function forgetDeleted(ctx: Context) {
   for (const docId of missing) {
     if (await ctx.paperless.findDocument(docId)) continue;
     forget.run(docId);
-    saveText(ctx, docId, undefined);
+    saveText(ctx, docId);
   }
 }
 

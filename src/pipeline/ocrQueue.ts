@@ -64,7 +64,7 @@ async function finish(ctx: Context, docId: number, state: "done" | "failed", rea
   // Last, because from then on the text looks as if it could be used.
   const text = savedText(ctx, docId);
   if (text) await ctx.paperless.setText(docId, text);
-  saveText(ctx, docId, undefined);
+  saveText(ctx, docId);
   const ended = { lease_expires_at: null, next_attempt_at: null };
   const ocr = enqueue(ctx.db, docId, "ocr", keyOf(docId), ctx.configHash);
   updateJob(ctx.db, ocr.id, { ...ended, state: "done", last_error: NO_TEXT });
@@ -106,6 +106,34 @@ function scheduleNext(ctx: Context, docId: number, reason: string) {
     next_attempt_at: started ?? later(HOUR),
   });
 }
+/** The text has arrived, or the document is gone. Wakes the job that waits for it. */
+function release(ctx: Context, job: Job) {
+  updateJob(ctx.db, job.id, { state: "done", last_error: null, lease_expires_at: null });
+  saveText(ctx, job.doc_id);
+  ctx.db
+    .prepare(
+      "UPDATE jobs SET next_attempt_at=NULL,updated_at=? WHERE doc_id=? AND stage='metadata' AND state='retry_wait'",
+    )
+    .run(now(), job.doc_id);
+}
+async function reprocess(ctx: Context, job: Job) {
+  updateJob(ctx.db, job.id, {
+    state: "running",
+    attempts: job.attempts + 1,
+    lease_expires_at: later(PATIENCE),
+    next_attempt_at: later(HOUR),
+  });
+  try {
+    await ctx.paperless.reprocess(job.doc_id);
+  } catch (error) {
+    // One refused document must not hold up the others. It has its turn again in an hour.
+    updateJob(ctx.db, job.id, { state: "retry_wait", lease_expires_at: null });
+    // Paperless itself is down. The others would only wait for the same timeout.
+    if (error instanceof NetworkError) throw error;
+  }
+}
+const isDue = ({ state, next_attempt_at }: Job) =>
+  state === "queued" || (state === "retry_wait" && (next_attempt_at ?? "") <= now());
 /**
  * Keeps documents without text in the queue until Mistral has read them. The plugin in Paperless
  * reads and accounts for them. This only asks again, once an hour, for as long as it takes.
@@ -132,36 +160,7 @@ export async function tendOcrQueue(
   const jobs = ctx.db
     .prepare("SELECT * FROM jobs WHERE stage='ocr' AND state<>'done' ORDER BY next_attempt_at")
     .all() as Job[];
-  const wake = ctx.db.prepare(
-    "UPDATE jobs SET next_attempt_at=NULL,updated_at=? WHERE doc_id=? AND stage='metadata' AND state='retry_wait'",
-  );
-  let started = 0;
-  for (const job of jobs) {
-    if (!waiting.has(job.doc_id)) {
-      // The text has arrived, or the document is gone.
-      updateJob(ctx.db, job.id, { state: "done", last_error: null, lease_expires_at: null });
-      saveText(ctx, job.doc_id, undefined);
-      wake.run(now(), job.doc_id);
-      continue;
-    }
-    const due =
-      job.state === "queued" ||
-      (job.state === "retry_wait" && (job.next_attempt_at ?? "") <= now());
-    if (!due || started >= PER_TICK) continue;
-    started++;
-    updateJob(ctx.db, job.id, {
-      state: "running",
-      attempts: job.attempts + 1,
-      lease_expires_at: later(PATIENCE),
-      next_attempt_at: later(HOUR),
-    });
-    try {
-      await ctx.paperless.reprocess(job.doc_id);
-    } catch (error) {
-      // One refused document must not hold up the others. It has its turn again in an hour.
-      updateJob(ctx.db, job.id, { state: "retry_wait", lease_expires_at: null });
-      // Paperless itself is down. The others would only wait for the same timeout.
-      if (error instanceof NetworkError) throw error;
-    }
-  }
+  for (const job of jobs) if (!waiting.has(job.doc_id)) release(ctx, job);
+  const due = jobs.filter((job) => waiting.has(job.doc_id) && isDue(job));
+  for (const job of due.slice(0, PER_TICK)) await reprocess(ctx, job);
 }
