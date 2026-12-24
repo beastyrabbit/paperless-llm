@@ -3,7 +3,9 @@
 Metadata processing for Paperless-ngx 3.5.1. One Node process serves the review
 UI, runs the polling worker, and journals work in SQLite.
 
-The service reads the text Paperless already stores. It does not perform OCR.
+The service reads the text Paperless already stores. It does not perform OCR. The
+separate Paperless parser plugin in [ocr-plugin](ocr-plugin/README.md) does that
+with Mistral. It is installed in Paperless and licensed under GPL-3.0-or-later.
 TypeSafe Jev classifies closed-set metadata. An OpenAI-compatible cloud or local
 endpoint extracts only the applicable open fields. A bounded gate checks source
 quotes, types, catalog duplicates, and selected semantic claims before applying

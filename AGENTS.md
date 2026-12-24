@@ -19,7 +19,9 @@ Project context: https://memex.eland-vega.ts.net/pages/projects/paperless-local-
 - Keep configuration and schemas in TypeScript and GitOps YAML. Secrets come only
   from environment variables. Never log provider bodies or raw credentials.
 - Tests mock HTTP and providers. Never call a live AI provider from a test.
-- This service performs no OCR. It reads the text Paperless stores.
+- This service performs no OCR. It reads the text Paperless stores. `ocr-plugin/` is a
+  separate Python package that runs inside Paperless, under GPL-3.0-or-later. Test it
+  with `ocr-plugin/run-tests.sh` (needs Docker). Never call Mistral from a test.
 - Mutate Paperless tags only through bulk modify_tags deltas.
 - Preserve human edits and unrelated custom fields. Verify remote writes.
 - Run smoke checks during implementation; full verification follows completion.

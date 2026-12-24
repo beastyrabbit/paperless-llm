@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ocr-plugin/`: a Paperless parser plugin for Mistral OCR with a Tesseract fallback.
 - Document date and storage path, and the custom field kinds `longtext` and `url`.
 - Optional custom fields and fields of document types that are recognised late.
 - German and English month names and two-digit years in dates.
@@ -16,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- Mistral OCR, its page budget and the `reconcile` command. OCR belongs in a
-  Paperless parser plugin.
+- Mistral OCR, its page budget and the `reconcile` command. The plugin in
+  `ocr-plugin/` replaces them.
 - Catalog consolidation, its page, aliases and the `consolidate` and `undo` commands.
 - `stagingMode: document` and the duplicate `/actions/*` routes.
 
