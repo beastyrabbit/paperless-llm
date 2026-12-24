@@ -64,20 +64,23 @@ async function forgetDeleted(ctx: Context) {
     )
     .pluck()
     .all() as number[];
-  for (const docId of missing) {
-    // The list may be older than the document, so only a clear answer counts.
-    if (await ctx.paperless.findDocument(docId)) continue;
-    ctx.db.transaction(() => {
-      ctx.db
-        .prepare(
-          "UPDATE changes SET status='rejected' WHERE doc_id=? AND status IN ('staged','failed')",
-        )
-        .run(docId);
-      ctx.db
-        .prepare("DELETE FROM jobs WHERE doc_id=? AND state NOT IN ('running','done')")
-        .run(docId);
-    })();
-  }
+  // The list may be older than the document, so only a clear answer counts.
+  for (const docId of missing) await forgetIfDeleted(ctx, docId);
+}
+/** Closes everything that is open about a document Paperless does not have any more. */
+export async function forgetIfDeleted(ctx: Context, docId: number): Promise<boolean> {
+  if (await ctx.paperless.findDocument(docId)) return false;
+  ctx.db.transaction(() => {
+    ctx.db
+      .prepare(
+        "UPDATE changes SET status='rejected' WHERE doc_id=? AND status IN ('staged','failed')",
+      )
+      .run(docId);
+    ctx.db
+      .prepare("DELETE FROM jobs WHERE doc_id=? AND state NOT IN ('running','done')")
+      .run(docId);
+  })();
+  return true;
 }
 
 export type Standing = "fertig" | "dir" | "laeuft" | "text" | "fehler" | "offen";

@@ -37,14 +37,15 @@ function refuseUnfinishedOcr(db: DB) {
       `${waiting} documents still wait for OCR in version 1.0.0. Let it finish them before the upgrade. Nothing was changed.`,
     );
 }
-/** Version 1.0.0 ignored legal forms in these keys. What a person decided for a name must be found. */
+/** Version 1.0.0 ignored legal forms in these keys. What a person decided for a name must be found.
+ * Where two names now share a key, the first one gets it. */
 function renewProposalKeys(db: DB) {
   const proposals = db
     .prepare(
       "SELECT id,entity_kind kind,json_extract(payload_json,'$.name') name FROM proposals WHERE entity_kind<>'tag'",
     )
     .all() as { id: string; kind: string; name: string | null }[];
-  const update = db.prepare("UPDATE proposals SET dedup_key=? WHERE id=?");
+  const update = db.prepare("UPDATE OR IGNORE proposals SET dedup_key=? WHERE id=?");
   for (const { id, kind, name } of proposals) if (name) update.run(proposalKey(kind, name), id);
 }
 export function migrate(db: DB, directory = new URL("./migrations/", import.meta.url)) {

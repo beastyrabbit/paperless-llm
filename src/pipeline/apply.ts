@@ -1,6 +1,7 @@
 import { type Change, type Proposal, propose, recordChange } from "../db/store.js";
 import type { DocumentPatch, PaperlessDocument } from "../paperless/client.js";
 import { empty, equal, HttpError, json, now, parseJson } from "../util.js";
+import { forgetIfDeleted } from "./archive.js";
 import type { Candidate, Context } from "./context.js";
 import type { NamedKind } from "./decide.js";
 import { normalize, proposalKey } from "./shortlist.js";
@@ -250,6 +251,8 @@ export async function applyCandidates(
       continue;
     }
     const conflict = humanOwned(ctx, doc, field);
+    // Someone has set the type or sender by now, so the document needs no new name.
+    if (conflict && field.newEntity) continue;
     const change = stage(ctx, doc, field, conflict);
     kept.add(change.id);
     if (field.passed && !field.newEntity && !conflict) ready.push(change);
@@ -354,13 +357,12 @@ async function forEachDocument(
   action: (change: Change) => Promise<unknown>,
 ) {
   const errors: unknown[] = [];
-  const reject = ctx.db.prepare("UPDATE changes SET status='rejected' WHERE id=?");
   for (const change of changes)
     try {
       await action(change);
     } catch (error) {
-      if (error instanceof HttpError && error.status === 404) reject.run(change.id);
-      else errors.push(error);
+      const missing = error instanceof HttpError && error.status === 404;
+      if (!missing || !(await forgetIfDeleted(ctx, Number(change.doc_id)))) errors.push(error);
     }
   if (errors.length) throw errors[0];
 }

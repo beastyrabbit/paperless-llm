@@ -26,7 +26,7 @@ export function testConfig(edit?: (config: Config) => void) {
       cloud: { baseUrl: "http://cloud.test/v1", model: "fixture" },
       local: { baseUrl: "http://local.test/v1", model: "fixture-local" },
     },
-    decision: { url: "http://decision.test/v1/decisions" },
+    decision: { url: "http://decision.test/v1/decisions", model: "google/gemini-decision-2" },
   });
   edit?.(config);
   return parseConfig(config);

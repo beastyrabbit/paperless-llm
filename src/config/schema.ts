@@ -42,16 +42,15 @@ export const configSchema = z
         requestTimeoutMs: z.number().int().positive().default(30_000),
       })
       .strict(),
-    /** The model that chooses among existing values. */
+    /** The model that chooses among existing values. It reads the documents, so nothing is assumed. */
     decision: z
       .object({
-        url: url.default("https://openrouter.ai/api/v1/decisions"),
-        model: z.string().min(1).default("google/gemini-decision-2"),
+        url,
+        model: z.string().min(1),
         /** How sure the model must be. Starting values: `calibrate` shows how often it is right. */
         thresholds: thresholds.prefault({}),
       })
-      .strict()
-      .prefault({}),
+      .strict(),
     llm: z
       .object({
         defaultProvider: route.default("cloud"),

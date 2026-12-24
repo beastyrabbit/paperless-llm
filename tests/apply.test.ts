@@ -213,10 +213,28 @@ describe("new names", () => {
     setup();
     for (const id of [2, 3]) fixture.docs.set(id, document(id));
     for (const id of [1, 2, 3]) await applyCandidates(fixture.ctx, id, [newSender("Neue Firma")]);
+    await applyCandidates(fixture.ctx, 2, [total("5.00", false)]);
     fixture.docs.delete(2);
     await acceptProposal(fixture.ctx, proposal().id);
     for (const id of [1, 3]) expect(fixture.docs.get(id)?.correspondent).toBeGreaterThan(0);
     expect(held(2)).toEqual([]);
+  });
+  it("keeps a written value when only the tags could not be read", async () => {
+    setup();
+    await applyCandidates(fixture.ctx, 1, [newSender("Neue Firma")]);
+    fixture.fail = (url) => (url.pathname === "/api/tags/" ? respond({}, 404) : undefined);
+    await expect(acceptProposal(fixture.ctx, proposal().id)).rejects.toThrow("404");
+    const row = fixture.db.prepare("SELECT status FROM changes WHERE field_name='correspondent'");
+    expect(row.pluck().all()).toEqual(["applied"]);
+  });
+  it("needs no new name once a person has set the sender", async () => {
+    const doc = setup();
+    await applyCandidates(fixture.ctx, 1, [newSender("Neue Firma")]);
+    doc.correspondent = 42;
+    await applyCandidates(fixture.ctx, 1, [newSender("Neue Firma")]);
+    expect(held()).toEqual([]);
+    await acceptProposal(fixture.ctx, proposal().id);
+    expect(doc.correspondent).toBe(42);
   });
   it("does not overwrite a sender that was set while the proposal waited", async () => {
     const doc = setup();

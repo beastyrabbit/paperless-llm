@@ -133,7 +133,7 @@ Mistral.
   now. Move descriptions and restrictions to `fields`.
 - `stagingMode: document` stops startup, because ignoring it would write fields that
   used to wait for review.
-- `jev` without `decision` stops startup, because documents would go to another
+- A configuration without `decision` stops startup, because documents would go to another
   provider. Add `decision` as in `config.example.yaml` and set `DECISION_API_KEY` to an
   OpenRouter key. `JEV_API_KEY` is no longer read, and the old thresholds do not carry
   over.

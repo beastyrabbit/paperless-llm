@@ -74,6 +74,7 @@ describe("configuration", () => {
     expect(() => parseConfig({ ...raw, stagingMode: "document" })).toThrow("stagingMode");
     expect(() => parseConfig({ ...raw, documentTypes: { Invoice: {} } })).toThrow("move the field");
     expect(() => parseConfig({ ...legacy, decision: undefined })).toThrow("configure decision");
+    expect(() => parseConfig({ ...raw, decision: undefined })).toThrow("decision");
   });
   it("never uses the key of the former provider", () => {
     const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");
@@ -123,6 +124,8 @@ describe("database", () => {
       INSERT INTO proposals(id,proposal_kind,entity_kind,dedup_key,payload_json,status,created_at) VALUES
         ('p1','new_entity','tag','new','{"name":"N"}','pending','t'),
         ('p2','merge','tag','merge','{}','approved','t'),
+        ('p4','new_entity','correspondent','new:correspondent:muster','{"name":"Muster e.V."}','rejected','t'),
+        ('p5','new_entity','correspondent','new:correspondent:muster e v','{"name":"Muster e-V"}','rejected','t'),
         ('p3','new_entity','correspondent','new:correspondent:n','{"name":"N GmbH"}','pending','t');
       INSERT INTO changes(id,doc_id,proposal_id,kind,field_name,status,verified_at,created_at) VALUES
         ('c1',1,'p1','document_field','tag:N','staged',NULL,'t'),
@@ -137,9 +140,9 @@ describe("database", () => {
         (row) => row.id,
       );
     expect(ids("jobs")).toEqual(["j1"]);
-    expect(ids("proposals")).toEqual(["p3"]);
+    expect(ids("proposals")).toEqual(["p3", "p4", "p5"]);
     expect(ids("changes")).toEqual(["c2", "c5"]);
-    const key = db.prepare("SELECT dedup_key FROM proposals").pluck().get();
+    const key = db.prepare("SELECT dedup_key FROM proposals WHERE id='p3'").pluck().get();
     expect(key).toBe("new:correspondent:n gmbh");
     expect(db.pragma("foreign_key_check")).toEqual([]);
     expect(db.pragma("user_version", { simple: true })).toBe(3);
