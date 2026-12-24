@@ -6,20 +6,7 @@ import { Fixture, respond } from "./helpers.js";
 
 let fixture: Fixture;
 afterEach(() => fixture?.close());
-describe("Paperless 3.5.1 client", () => {
-  it("scales the OCR timeout by reserved pages and caps it at ten minutes", async () => {
-    fixture = new Fixture();
-    const timeout = vi.spyOn(AbortSignal, "timeout");
-    await fixture.ctx.mistral.ocr(Buffer.from("%PDF-"), 2);
-    expect(timeout).toHaveBeenLastCalledWith(90_000);
-    await fixture.ctx.mistral.ocr(Buffer.from("%PDF-"), 100);
-    expect(timeout).toHaveBeenLastCalledWith(600_000);
-    fixture.ctx.config.ocr.timeoutMs = 10_000;
-    fixture.ctx.config.ocr.perPageTimeoutMs = 1000;
-    await fixture.ctx.mistral.ocr(Buffer.from("%PDF-"), 2);
-    expect(timeout).toHaveBeenLastCalledWith(12_000);
-    timeout.mockRestore();
-  });
+describe("Paperless client", () => {
   it("paginates without following third-party next URLs", async () => {
     fixture = new Fixture();
     fixture.pageSize = 1;
@@ -40,24 +27,6 @@ describe("Paperless 3.5.1 client", () => {
       "Unsupported",
     );
   });
-  it("preserves unrelated custom fields and rejects concurrent human edits", async () => {
-    fixture = new Fixture();
-    const doc = fixture.docs.get(1);
-    if (!doc) throw new Error("fixture");
-    doc.custom_fields = [
-      { field: 999, value: "human" },
-      { field: 101, value: "10.00" },
-    ];
-    await fixture.ctx.paperless.patchCustomFields(1, [
-      { field: 101, value: "20.00", expected: "10.00" },
-    ]);
-    expect(doc.custom_fields).toContainEqual({ field: 999, value: "human" });
-    await expect(
-      fixture.ctx.paperless.patchCustomFields(1, [
-        { field: 101, value: "30.00", expected: "10.00" },
-      ]),
-    ).rejects.toThrow("changed externally");
-  });
   it("disables matching on created entities and detects competitors", async () => {
     fixture = new Fixture();
     fixture.catalog.correspondents.push({ id: 8, name: "Native", matching_algorithm: 6 });
@@ -67,10 +36,8 @@ describe("Paperless 3.5.1 client", () => {
       { id: 8, name: "Native", matching_algorithm: 6 },
     ]);
   });
-  it("bounds labels before network requests and validates response schemas", async () => {
+  it("validates response schemas", async () => {
     fixture = new Fixture();
-    await expect(fixture.ctx.paperless.labelVersion(1, 1, "x".repeat(65))).rejects.toThrow("64");
-    expect(fixture.calls).toHaveLength(0);
     fixture.fail = () => respond({ id: "invalid" });
     await expect(fixture.ctx.paperless.getDocument(1)).rejects.toThrow();
   });
@@ -86,11 +53,10 @@ describe("Paperless 3.5.1 client", () => {
   });
 });
 describe("Jev", () => {
-  it("parses choice, noul and score against the published named-answer contract", async () => {
+  it("parses choice and noul against the published named-answer contract", async () => {
     fixture = new Fixture();
     expect((await fixture.ctx.jev.choice("source", "pick", { a: "A", b: "B" })).value).toBe("a");
     expect((await fixture.ctx.jev.noul("source", "check")).value).toBe(true);
-    expect((await fixture.ctx.jev.score("source", "rate", ["low", "high"])).value).toBe(1);
     expect(fixture.providerCalls("jev.test")[0]?.body).toMatchObject({
       model: "jev-latest",
       state: "source",

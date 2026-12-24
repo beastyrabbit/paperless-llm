@@ -17,14 +17,13 @@ await new Promise((resolve) => probe.close(resolve));
 const config = parse(await readFile("config.example.yaml", "utf8"));
 config.server = { port, host: "127.0.0.1" };
 config.paperless.url = "http://127.0.0.1:1";
-config.ocr.enabled = false;
 config.polling.enabled = false;
 const configPath = join(directory, "config.yaml");
 await writeFile(configPath, stringify(config));
 const processUnderTest = spawn(process.execPath, ["dist/cli.js", "serve"], {
   env: { ...process.env, PAPERLESS_LLM_CONFIG: configPath,
     PAPERLESS_LLM_DB: join(directory, "state.db"), PAPERLESS_TOKEN: "artifact-fixture",
-    MISTRAL_API_KEY: "", JEV_API_KEY: "", LLM_API_KEY: "", LOCAL_LLM_API_KEY: "",
+    JEV_API_KEY: "", LLM_API_KEY: "", LOCAL_LLM_API_KEY: "",
     APP_VERSION: "1.2.3", APP_REVISION: "a".repeat(40) },
   stdio: ["ignore", "pipe", "pipe"],
 });
@@ -41,7 +40,7 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.ok(ready, "Built CLI did not become healthy");
-  for (const path of ["/", "/consolidation", "/activity", "/config", "/privacy", "/datenschutz", "/impressum", "/legal-notice"]) {
+  for (const path of ["/", "/activity", "/config", "/privacy", "/datenschutz", "/impressum", "/legal-notice"]) {
     const response = await fetch(base + path);
     assert.equal(response.status, 200, path);
     assert.match(response.headers.get("content-type") ?? "", /text\/html/);
@@ -51,7 +50,7 @@ try {
     version: "1.2.3", revision: "a".repeat(40),
   });
   assert.equal((await fetch(base + "/assets/styles.css")).status, 200);
-  assert.equal((await fetch(base + "/actions/consolidation/scan", { method: "POST", headers: { Origin: "https://elsewhere.test" } })).status, 403);
+  assert.equal((await fetch(base + "/review/documents/1/reject", { method: "POST", headers: { Origin: "https://elsewhere.test" } })).status, 403);
 } finally {
   processUnderTest.kill("SIGTERM");
   const timeout = setTimeout(() => processUnderTest.kill("SIGKILL"), 5000);

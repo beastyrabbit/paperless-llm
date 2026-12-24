@@ -15,7 +15,6 @@ export function ConfigPage({
 }) {
   const providers = [
     ["Paperless-ngx", config.paperless.url, "None", "paperlessToken"],
-    ["Mistral OCR", config.ocr.mistralApiBaseUrl, config.ocr.mistralModel, "mistralApiKey"],
     ["Jev", config.jev.apiBaseUrl, config.jev.model, "jevApiKey"],
     ["Cloud LLM", config.llm.cloud.baseUrl, config.llm.cloud.model, "llmApiKey"],
     ["Local LLM", config.llm.local.baseUrl, config.llm.local.model, "localLlmApiKey"],
@@ -53,10 +52,6 @@ export function ConfigPage({
             <dd>
               <code class="config-hash">{configHash}</code>
             </dd>
-          </div>
-          <div>
-            <dt>Staging mode</dt>
-            <dd>{config.stagingMode.replaceAll("_", " ")}</dd>
           </div>
           <div>
             <dt>Polling</dt>
@@ -142,51 +137,6 @@ export function ConfigPage({
         </div>
       </Part>
       <Part
-        id="ocr"
-        title="OCR limits"
-        note="Pages are reserved before the paid provider call, including calls whose outcome is uncertain."
-      >
-        <Ledger headings={["Setting", "Value", "Effect"]}>
-          <tbody>
-            {[
-              [
-                "ocr.enabled",
-                String(config.ocr.enabled),
-                "Enable paid OCR for eligible new documents.",
-              ],
-              [
-                "ocr.notBefore",
-                config.ocr.notBefore,
-                "Older documents keep their existing OCR text.",
-              ],
-              [
-                "ocr.maxPagesPerDay",
-                String(config.ocr.maxPagesPerDay),
-                "Daily reserved page cap. Resets at 00:00 UTC.",
-              ],
-              [
-                "ocr.versionMode",
-                config.ocr.versionMode,
-                "Write text in place or create a derivative version.",
-              ],
-              [
-                "ocr.allowAutoRetryUncertain",
-                String(config.ocr.allowAutoRetryUncertain),
-                "Automatic repetition of an ambiguous paid call requires this explicit setting.",
-              ],
-            ].map(([key, value, effect]) => (
-              <tr key={key}>
-                <td class="cell-main">
-                  <code>{key}</code>
-                </td>
-                <td data-label="Value">{value}</td>
-                <td data-label="Effect">{effect}</td>
-              </tr>
-            ))}
-          </tbody>
-        </Ledger>
-      </Part>
-      <Part
         id="types"
         title="Document types"
         note="Each type lists its extraction fields. Thresholds below come from the active configuration."
@@ -231,7 +181,7 @@ export function ConfigPage({
                             <td data-label="Checks">
                               Verbatim evidence and type validation
                               {field.maxLength
-                                ? `, length up to ${Math.min(128, field.maxLength)}`
+                                ? `, length up to ${field.kind === "string" ? Math.min(128, field.maxLength) : field.maxLength}`
                                 : ""}
                             </td>
                             <td data-label="Semantic threshold">
@@ -305,16 +255,8 @@ export function ConfigPage({
               "Compare Jev decisions with existing metadata. Reports precision and shortlist recall; it does not change Paperless metadata.",
             ],
             [
-              "node dist/cli.js consolidate",
-              "Scan for duplicate names using Jev and record proposals. Add --suggest to ask the LLM for additional candidate pairs.",
-            ],
-            [
-              "node dist/cli.js reconcile",
-              "Rebuild local OCR state from document version markers after restoring the database.",
-            ],
-            [
-              "node dist/cli.js undo <batchId>",
-              "Reverse journaled changes in one merge batch while preserving later human edits.",
+              "node dist/cli.js links --dry-run",
+              "Count the document links the weekly job would add or hold. Without --dry-run it runs once now.",
             ],
           ].map(([command, description]) => (
             <div key={command}>

@@ -7,7 +7,10 @@ export interface Classification {
   fields: Candidate[];
   documentTypeName?: string;
   openFields: OpenField[];
-  needsL3: boolean;
+  /** Every custom field of the type, closed and open. */
+  definitions: OpenField[];
+  /** Standard fields that only extraction can read. */
+  standardFields: string[];
   shortlists: Record<string, Record<string, string>>;
 }
 export function templateTitle(
@@ -21,7 +24,7 @@ export function templateTitle(
   const inputs = [...template.matchAll(/\{([^{}]+)\}/g)].map((match) => match[1] ?? "");
   const values = new Map<string, unknown>([["created", doc.created?.slice(0, 10)]]);
   for (const field of fields)
-    if (field.passed && !field.newEntity) {
+    if (field.passed && !field.newEntity && field.value !== null) {
       values.set(field.field.replace(/^custom:/, ""), field.checks?.displayValue ?? field.value);
     }
   if (inputs.some((input) => values.get(input) === undefined || values.get(input) === null))
@@ -53,13 +56,7 @@ export async function classify(
   const lists: Classification["shortlists"] = {};
   const selectEntity = async (field: "document_type" | "correspondent", threshold: number) => {
     const entities = field === "document_type" ? catalog.document_types : catalog.correspondents;
-    const candidates = shortlist(
-      ctx.db,
-      doc.content,
-      entities,
-      field,
-      ctx.config.jev.shortlistLimit,
-    );
+    const candidates = shortlist(doc.content, entities, ctx.config.jev.shortlistLimit);
     lists[field] = candidates.criteria;
     const decision = await ctx.jev.choice(
       doc.content,
@@ -80,11 +77,44 @@ export async function classify(
     });
     return entity && passed ? entity.name : undefined;
   };
-  const documentTypeName = await selectEntity(
-    "document_type",
-    ctx.config.jev.thresholds.documentType,
-  );
+  // A type already set in Paperless decides which fields apply. It is never second-guessed.
+  const existingType = catalog.document_types.find((entry) => entry.id === doc.document_type);
+  if (existingType)
+    fields.push({
+      field: "document_type",
+      value: existingType.id,
+      confidence: 1,
+      passed: true,
+      checks: { source: "paperless", displayValue: existingType.name },
+    });
+  const documentTypeName =
+    existingType?.name ??
+    (await selectEntity("document_type", ctx.config.jev.thresholds.documentType));
   await selectEntity("correspondent", ctx.config.jev.thresholds.correspondent);
+  if (catalog.storage_paths.length) {
+    const threshold = ctx.config.jev.thresholds.storagePath;
+    const criteria = Object.fromEntries([
+      ...catalog.storage_paths
+        .slice(0, 253)
+        .map((entry) => [String(entry.id), `${entry.name} (${entry.path ?? "no path"})`]),
+      [NONE, "None of the listed storage paths applies"],
+      [UNRESOLVED, "Insufficient evidence or ambiguous"],
+    ]) as Record<string, string>;
+    lists.storage_path = criteria;
+    const decision = await ctx.jev.choice(
+      doc.content,
+      "Select the storage path this document belongs in. Prefer unresolved over guessing.",
+      criteria,
+    );
+    const entity = catalog.storage_paths.find((entry) => String(entry.id) === decision.value);
+    fields.push({
+      field: "storage_path",
+      value: entity?.id ?? null,
+      confidence: decision.confidence,
+      passed: decision.confidence >= threshold && (Boolean(entity) || decision.value === NONE),
+      checks: { layer: 2, choice: decision.value, displayValue: entity?.name, threshold },
+    });
+  }
   await Promise.all(
     Object.entries(ctx.config.tags.curated).map(async ([name, definition]) => {
       const decision = await ctx.jev.noul(
@@ -102,6 +132,23 @@ export async function classify(
       });
     }),
   );
+  const typed = await classifyTypeFields(ctx, doc, catalog, documentTypeName);
+  return {
+    ...typed,
+    fields: [...fields, ...typed.fields],
+    shortlists: { ...lists, ...typed.shortlists },
+    standardFields: ["created"],
+  };
+}
+/** Classifies the closed custom fields of one document type and lists its open ones. */
+export async function classifyTypeFields(
+  ctx: Context,
+  doc: PaperlessDocument,
+  catalog: Catalog,
+  documentTypeName?: string,
+): Promise<Classification> {
+  const fields: Candidate[] = [];
+  const lists: Classification["shortlists"] = {};
   const schema = documentTypeName ? ctx.config.documentTypes[documentTypeName] : undefined;
   const closed =
     schema?.openFields.filter((field) => field.kind === "boolean" || field.kind === "select") ?? [];
@@ -156,9 +203,12 @@ export async function classify(
   }
   const openFields =
     schema?.openFields.filter((field) => field.kind !== "select" && field.kind !== "boolean") ?? [];
-  const needsL3 =
-    fields.some((field) => !field.passed) || openFields.some((field) => field.required);
-  const title = templateTitle(ctx, fields, doc, documentTypeName);
-  if (title) fields.push(title);
-  return { fields, documentTypeName, openFields, needsL3, shortlists: lists };
+  return {
+    fields,
+    documentTypeName,
+    openFields,
+    definitions: [...closed, ...openFields],
+    standardFields: [],
+    shortlists: lists,
+  };
 }

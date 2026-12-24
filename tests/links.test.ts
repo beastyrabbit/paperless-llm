@@ -1,0 +1,218 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { runCommand } from "../src/cli.js";
+import { type Change, enqueue, getJob, type Job, updateJob } from "../src/db/store.js";
+import { LinkJob, linkDocuments } from "../src/links/job.js";
+import { matchLinks } from "../src/links/match.js";
+import { applyCandidates, approveReview, rejectReview } from "../src/pipeline/apply.js";
+import { recoverLeases, Worker } from "../src/pipeline/worker.js";
+import { createApp } from "../src/web/server.js";
+import { document, Fixture, respond } from "./helpers.js";
+
+let fixture: Fixture;
+afterEach(() => {
+  vi.useRealTimers();
+  fixture?.close();
+});
+const rule = { matchFields: ["invoice_number"], minLength: 6, maxGroupSize: 3 };
+const owner = (id: number, number: string, correspondent: number | null = 1) =>
+  document(id, {
+    content: "Invoice",
+    tags: [99],
+    correspondent,
+    custom_fields: [{ field: 103, value: number }],
+  });
+const mention = (id: number, content: string, correspondent: number | null = 1) =>
+  document(id, { content, tags: [99], correspondent });
+function setup() {
+  fixture = new Fixture((config) => {
+    config.documentLinks = { enabled: true, intervalDays: 7, fields: { related: rule } };
+  });
+  fixture.catalog.custom_fields.push({ id: 200, name: "related", data_type: "documentlink" });
+  fixture.docs.clear();
+  for (const doc of [
+    owner(1, "RE-2026-0012"),
+    mention(2, "Mahnung\nzu Rechnung RE 2026/0012 vom 1.11.2026\nBitte zahlen"),
+    mention(3, "Anderer Absender, RE-2026-0012", 5),
+    mention(4, "RE-2026-00123 ist eine andere Nummer"),
+  ])
+    fixture.docs.set(doc.id, doc);
+  return fixture;
+}
+const links = (id: number) =>
+  fixture.docs.get(id)?.custom_fields.find((entry) => entry.field === 200)?.value;
+const runs = () =>
+  fixture.db.prepare("SELECT * FROM jobs WHERE stage='links' ORDER BY rowid").all() as Job[];
+
+describe("link matching", () => {
+  it("matches whole numbers across separators and ignores short and common ones", async () => {
+    const documents = [
+      owner(1, "RE-2026-0012"),
+      mention(2, "Rechnung RE 2026/0012"),
+      mention(12, "Verwendungszweck RE20260012"),
+      mention(3, "XRE-2026-0012 und RE-2026-00121"),
+      owner(4, "12345"),
+      mention(5, "PLZ 12345"),
+      ...[6, 7, 8, 9].map((id) => owner(id, "KD-777777")),
+      owner(10, "ohne Ziffern"),
+      mention(11, "ohne Ziffern"),
+    ];
+    const result = await matchLinks(documents, [103], rule);
+    expect(result).toEqual({
+      tooCommon: 1,
+      pairs: [
+        {
+          doc: 2,
+          target: 1,
+          identifier: "RE-2026-0012",
+          quote: "Rechnung RE 2026/0012",
+          certain: true,
+        },
+        {
+          doc: 12,
+          target: 1,
+          identifier: "RE-2026-0012",
+          quote: "Verwendungszweck RE20260012",
+          certain: true,
+        },
+      ],
+    });
+  });
+  it("treats an unknown correspondent as uncertain and pairs two owners once", async () => {
+    const result = await matchLinks([owner(1, "AB-1234", null), owner(2, "AB1234", null)], [103], {
+      ...rule,
+    });
+    expect(result.pairs).toMatchObject([{ doc: 2, target: 1, certain: false }]);
+  });
+});
+describe("link run", () => {
+  it("writes certain links, holds uncertain ones and keeps existing values", async () => {
+    setup();
+    const doc = fixture.docs.get(2);
+    if (doc)
+      doc.custom_fields = [
+        { field: 101, value: "5.00" },
+        { field: 200, value: [4] },
+      ];
+    expect(await linkDocuments(fixture.ctx)).toEqual({
+      documents: 4,
+      linked: 1,
+      held: 1,
+      tooCommon: 0,
+    });
+    expect(fixture.docs.get(2)?.custom_fields).toEqual([
+      { field: 101, value: "5.00" },
+      { field: 200, value: [4, 1] },
+    ]);
+    expect(links(3)).toBeUndefined();
+    expect(fixture.docs.get(3)?.tags).toEqual([99, 11]);
+    expect(fixture.docs.get(2)?.tags).toEqual([99]);
+    expect(fixture.providerCalls("jev.test")).toHaveLength(0);
+    expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
+    const html = await (await createApp(fixture.ctx).request("/")).text();
+    expect(html).toContain("related: add link");
+    expect(html).toContain("not the same known correspondent");
+    await approveReview(fixture.ctx, 3);
+    expect(links(3)).toEqual([1]);
+    expect(fixture.docs.get(3)?.tags).toEqual([99]);
+  });
+  it("never repeats a rejected link or one that a person removed again", async () => {
+    setup();
+    await linkDocuments(fixture.ctx);
+    await rejectReview(fixture.ctx, 3);
+    const doc = fixture.docs.get(2);
+    if (doc) doc.custom_fields = [];
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0, held: 0 });
+    expect(links(2)).toBeUndefined();
+  });
+  it("does not lose a field when metadata and links are written at the same time", async () => {
+    setup();
+    const type = { field: "document_type", value: 2, passed: true, confidence: 1 };
+    const total = {
+      field: "custom:total",
+      value: "5.00",
+      passed: true,
+      confidence: 1,
+      checks: { customFieldId: 101 },
+    };
+    await Promise.all([linkDocuments(fixture.ctx), applyCandidates(fixture.ctx, 2, [type, total])]);
+    expect(fixture.docs.get(2)?.custom_fields).toHaveLength(2);
+  });
+  it("skips documents that wait for metadata and reports without writing in a dry run", async () => {
+    setup();
+    expect(await runCommand(["links", "--dry-run"], fixture.ctx)).toMatchObject({
+      linked: 1,
+      held: 1,
+    });
+    fixture.docs.get(2)?.tags.push(10);
+    enqueue(fixture.db, 3, "metadata", "busy", fixture.ctx.configHash);
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0, held: 0 });
+    expect(fixture.calls.every((call) => call.method === "GET")).toBe(true);
+    expect(fixture.db.prepare("SELECT * FROM changes").all() as Change[]).toHaveLength(0);
+  });
+  it("keeps held links when a metadata run replaces its own held values", async () => {
+    setup();
+    await linkDocuments(fixture.ctx);
+    fixture.docs.get(3)?.tags.push(10);
+    await new Worker(fixture.ctx).tick();
+    expect(
+      fixture.db.prepare("SELECT status FROM changes WHERE field_name='link:related:1'").all(),
+    ).toContainEqual({ status: "staged" });
+    expect(fixture.docs.get(3)?.tags).toContain(11);
+  });
+});
+describe("link schedule", () => {
+  it("runs once per interval and repeats a failed run after a day", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime("2026-12-01T00:00:00Z");
+    setup();
+    const job = new LinkJob(fixture.ctx);
+    await job.tick();
+    vi.setSystemTime("2026-12-07T23:00:00Z");
+    await job.tick();
+    expect(runs()).toMatchObject([{ state: "done" }]);
+    vi.setSystemTime("2026-12-08T00:00:00Z");
+    fixture.fail = () => respond({}, 503);
+    await job.tick();
+    expect(runs()[1]).toMatchObject({ state: "failed", last_error: "Paperless: HTTP 503" });
+    vi.setSystemTime("2026-12-08T12:00:00Z");
+    await job.tick();
+    expect(runs()).toHaveLength(2);
+    vi.setSystemTime("2026-12-09T00:00:00Z");
+    fixture.fail = undefined;
+    await job.tick();
+    expect(runs()[2]?.state).toBe("done");
+  });
+  it("stays separate from the metadata worker and can be retried in Activity", async () => {
+    setup();
+    fixture.catalog.custom_fields = fixture.catalog.custom_fields.filter(({ id }) => id !== 200);
+    const job = new LinkJob(fixture.ctx);
+    await job.tick();
+    const failed = runs()[0];
+    if (!failed) throw new Error("fixture");
+    expect(failed.last_error).toBe("Custom field not found: related");
+    const app = createApp(fixture.ctx);
+    expect(await (await app.request("/activity")).text()).toContain("Document links");
+    await app.request(`/activity/runs/${failed.id}/retry`, {
+      method: "POST",
+      headers: { Origin: "http://localhost" },
+    });
+    await new Worker(fixture.ctx).tick();
+    expect(getJob(fixture.db, failed.id)?.state).toBe("queued");
+    fixture.catalog.custom_fields.push({ id: 200, name: "related", data_type: "documentlink" });
+    await job.tick();
+    expect(getJob(fixture.db, failed.id)?.state).toBe("done");
+    expect(await (await app.request("/activity")).text()).toContain("1 linked, 1 for review");
+  });
+  it("marks an interrupted run as failed and refuses a second active one", async () => {
+    setup();
+    const row = enqueue(fixture.db, 0, "links", "old", fixture.ctx.configHash);
+    updateJob(fixture.db, row.id, { state: "running", lease_expires_at: "2999-01-01" });
+    await expect(runCommand(["links"], fixture.ctx)).rejects.toThrow("already active");
+    updateJob(fixture.db, row.id, { lease_expires_at: "2020-01-01" });
+    recoverLeases(fixture.ctx);
+    expect(getJob(fixture.db, row.id)?.state).toBe("running");
+    await new LinkJob(fixture.ctx).tick();
+    expect(getJob(fixture.db, row.id)?.state).toBe("failed");
+    expect(await runCommand(["links"], fixture.ctx)).toMatchObject({ linked: 1 });
+  });
+});

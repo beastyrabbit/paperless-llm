@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Document date and storage path, and the custom field kinds `longtext` and `url`.
+- Optional custom fields and fields of document types that are recognised late.
+- German and English month names and two-digit years in dates.
+- A separate weekly job that fills document-link fields, and the `links` command.
+
+### Removed
+
+- Mistral OCR, its page budget and the `reconcile` command. OCR belongs in a
+  Paperless parser plugin.
+- Catalog consolidation, its page, aliases and the `consolidate` and `undo` commands.
+- `stagingMode: document` and the duplicate `/actions/*` routes.
+
+### Changed
+
+- 1.0.0 configuration keys for removed features are ignored with a warning for
+  one release. See the upgrade notes in `docs/user/operation.md`.
+- A document type already set in Paperless is used instead of being classified again.
+- A new run replaces values that an earlier run left for review.
+- The example configuration uses `gpt-6.1-terra`.
+- `calibrate` reports its Jev usage in the command output.
+
 ## [0.1.0] - 2025-01-06
 
 ### Added

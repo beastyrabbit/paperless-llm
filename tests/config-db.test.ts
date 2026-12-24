@@ -1,30 +1,31 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
+import Database from "better-sqlite3";
+import { describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import { loadConfig, parseConfig, redactedConfig } from "../src/config/index.js";
 import { migrate, openDb } from "../src/db/db.js";
-import { enqueue, propose } from "../src/db/store.js";
+import { enqueue, propose, recordChange } from "../src/db/store.js";
 import { testConfig } from "./helpers.js";
 
 describe("configuration", () => {
-  it("parses the checked-in example with spend disabled and deterministic hashes", () => {
+  it("parses the checked-in example with polling disabled and deterministic hashes", () => {
     const raw = parse(readFileSync("config.example.yaml", "utf8"));
     const result = parseConfig(raw);
-    expect(result.config.ocr.enabled).toBe(false);
+    expect(result.retired).toEqual([]);
     expect(result.config.polling.enabled).toBe(false);
     expect(parseConfig(Object.fromEntries(Object.entries(raw).reverse())).configHash).toBe(
       result.configHash,
     );
     const changed = structuredClone(result.config);
-    changed.ocr.maxPagesPerDay++;
+    changed.polling.batchSize++;
     expect(parseConfig(changed).configHash).not.toBe(result.configHash);
   });
   it.each([
     { jev: { shortlistLimit: 254 } },
-    { ocr: { notBefore: "2026-99-99" } },
+    { jev: { unknown: true } },
     { paperless: { token: "forbidden-in-yaml" } },
     { llm: { maxJsonRepairRetries: 2 } },
   ])("rejects unsafe config %j", (override) => {
@@ -46,6 +47,24 @@ describe("configuration", () => {
       }),
     ).toThrow();
   });
+  it("ignores v1.0.0 keys with a warning and without changing the config hash", () => {
+    const raw = parse(readFileSync("config.example.yaml", "utf8"));
+    const legacy = structuredClone(raw);
+    legacy.ocr = { enabled: false, notBefore: "2026-11-22" };
+    legacy.stagingMode = "dependency_aware";
+    legacy.jev.thresholds.consolidation = 0.98;
+    const result = parseConfig(legacy);
+    expect(result.retired).toEqual(["stagingMode", "ocr", "jev.thresholds.consolidation"]);
+    expect(result.configHash).toBe(parseConfig(raw).configHash);
+    expect(legacy.ocr).toBeDefined();
+    const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");
+    writeFileSync(path, JSON.stringify(legacy));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    loadConfig({ PAPERLESS_LLM_CONFIG: path, PAPERLESS_TOKEN: "fixture" });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("stagingMode, ocr"));
+    warn.mockRestore();
+    expect(() => parseConfig({ ...raw, stagingMode: "document" })).toThrow("stagingMode");
+  });
   it("loads secrets only from env and never exposes their values", () => {
     const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");
     writeFileSync(path, readFileSync("config.example.yaml"));
@@ -61,40 +80,77 @@ describe("configuration", () => {
   });
 });
 describe("database", () => {
-  it("has five core tables and runtime state, durable pragmas, and idempotent migrations", () => {
+  it("has three tables, durable pragmas, and idempotent migrations", () => {
     const path = join(mkdtempSync(join(tmpdir(), "paperless-db-")), "test.db");
     const db = openDb(path);
     expect(db.pragma("journal_mode", { simple: true })).toBe("wal");
     expect(db.pragma("synchronous", { simple: true })).toBe(2);
     expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
-    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toHaveLength(6);
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()).toHaveLength(3);
     migrate(db);
-    expect(db.pragma("user_version", { simple: true })).toBe(2);
+    expect(db.pragma("user_version", { simple: true })).toBe(3);
+    db.close();
+  });
+  it("upgrades a populated v1.0.0 database and keeps metadata history", () => {
+    const directory = mkdtempSync(join(tmpdir(), "paperless-v2-"));
+    for (const file of ["001_core.sql", "002_runtime_state.sql"])
+      copyFileSync(join("src/db/migrations", file), join(directory, file));
+    const db = new Database(":memory:");
+    db.pragma("foreign_keys = ON");
+    migrate(db, pathToFileURL(`${directory}/`));
+    db.exec(`
+      INSERT INTO sources(doc_id,ocr_status,updated_at) VALUES(1,'done','t');
+      INSERT INTO runtime_state VALUES('last_reconcile','t');
+      INSERT INTO aliases VALUES('a','tag',1,'A','B','b','name','t');
+      INSERT INTO jobs(id,idempotency_key,doc_id,stage,state,config_hash,created_at,updated_at) VALUES
+        ('j1','k1',1,'metadata','done','h','t','t'),
+        ('j2','k2',1,'ocr','uncertain','h','t','t'),
+        ('j3','k3',0,'consolidation','done','h','t','t');
+      INSERT INTO proposals(id,proposal_kind,entity_kind,dedup_key,payload_json,status,created_at) VALUES
+        ('p1','new_entity','tag','new','{"name":"N"}','pending','t'),
+        ('p2','merge','tag','merge','{}','approved','t');
+      INSERT INTO changes(id,doc_id,proposal_id,kind,field_name,status,verified_at,created_at) VALUES
+        ('c1',1,'p1','document_field','tag:N','staged',NULL,'t'),
+        ('c2',1,'p2','consolidation_merge','correspondent','applied','t','t'),
+        ('c3',1,'p2','consolidation_merge','correspondent','undone','t','t'),
+        ('c4',NULL,'p2','entity_create','retired_entity','applied','t','t');
+    `);
+    migrate(db);
+    const ids = (table: string) =>
+      (db.prepare(`SELECT id FROM ${table} ORDER BY id`).all() as { id: string }[]).map(
+        (row) => row.id,
+      );
+    expect(ids("jobs")).toEqual(["j1"]);
+    expect(ids("proposals")).toEqual(["p1"]);
+    expect(ids("changes")).toEqual(["c1", "c2"]);
+    expect(db.pragma("foreign_key_check")).toEqual([]);
+    expect(db.pragma("user_version", { simple: true })).toBe(3);
+    recordChange(db, { docId: 2, field: "title", original: "", proposed: "New" });
+    enqueue(db, 2, "metadata", "k4", "h");
+    propose(db, "tag", "another", { name: "M" });
     db.close();
   });
   it("rolls back a broken migration transaction", () => {
     const db = openDb(":memory:");
     const directory = mkdtempSync(join(tmpdir(), "paperless-migration-"));
     writeFileSync(
-      join(directory, "003_bad.sql"),
+      join(directory, "004_bad.sql"),
       "CREATE TABLE should_rollback(id INTEGER); INVALID SQL;",
     );
     expect(() => migrate(db, pathToFileURL(`${directory}/`))).toThrow();
     expect(
       db.prepare("SELECT name FROM sqlite_master WHERE name='should_rollback'").get(),
     ).toBeUndefined();
-    expect(db.pragma("user_version", { simple: true })).toBe(2);
+    expect(db.pragma("user_version", { simple: true })).toBe(3);
     db.close();
   });
   it("deduplicates jobs and rejected proposals", () => {
     const db = openDb(":memory:");
     const a = enqueue(db, 1, "metadata", "same", "hash");
     expect(enqueue(db, 1, "metadata", "same", "hash").id).toBe(a.id);
-    const proposal = propose(db, "new_entity", "correspondent", "same", { name: "Acme" });
+    const proposal = propose(db, "correspondent", "same", { name: "Acme" });
     db.prepare("UPDATE proposals SET status='rejected' WHERE id=?").run(proposal.id);
-    expect(propose(db, "new_entity", "correspondent", "same", { name: "Acme" }).status).toBe(
-      "rejected",
-    );
+    expect(propose(db, "correspondent", "same", { name: "Acme" }).status).toBe("rejected");
     db.close();
   });
 });

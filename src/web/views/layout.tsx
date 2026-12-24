@@ -2,7 +2,7 @@ import type { Child } from "hono/jsx";
 import { Alert } from "./components.js";
 
 export interface Shell {
-  counts: { review: number; consolidation: number; activity: number };
+  counts: { review: number; activity: number };
   externalUrl: string;
   configHash: string;
   unavailable?: string;
@@ -10,7 +10,7 @@ export interface Shell {
 export function Counts({ counts, oob = false }: { counts: Shell["counts"]; oob?: boolean }) {
   return (
     <>
-      {(["review", "consolidation", "activity"] as const).map((key) => (
+      {(["review", "activity"] as const).map((key) => (
         <span
           key={key}
           class="tab-count"
@@ -32,7 +32,7 @@ export function Layout({
   children,
 }: {
   title: string;
-  active: "review" | "consolidation" | "activity" | "config";
+  active: "review" | "activity" | "config";
   lede: string;
   summary?: Child;
   shell: Shell;
@@ -78,7 +78,6 @@ export function Layout({
             {(
               [
                 ["review", "/", "Review"],
-                ["consolidation", "/consolidation", "Consolidation"],
                 ["activity", "/activity", "Activity"],
                 ["config", "/config", "Configuration"],
               ] as const

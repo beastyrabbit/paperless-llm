@@ -1,5 +1,4 @@
 import type { OpenField } from "../config/index.js";
-import type { Alias } from "../db/store.js";
 import type { Catalog } from "../paperless/client.js";
 import { equal } from "../util.js";
 import { type Candidate, type Context, entitiesOf } from "./context.js";
@@ -28,13 +27,52 @@ export function groundedWindow(text: string, quote: string): string | null {
     ? text.slice(Math.max(0, range.start - 250), Math.min(text.length, range.end + 250))
     : null;
 }
+const months = [
+  ["januar", "january", "jan", "jänner"],
+  ["februar", "february", "feb"],
+  ["märz", "maerz", "march", "mär", "mar"],
+  ["april", "apr"],
+  ["mai", "may"],
+  ["juni", "june", "jun"],
+  ["juli", "july", "jul"],
+  ["august", "aug"],
+  ["september", "sept", "sep"],
+  ["oktober", "october", "okt", "oct"],
+  ["november", "nov"],
+  ["dezember", "december", "dez", "dec"],
+];
+const monthPattern = months
+  .flat()
+  .sort((a, b) => b.length - a.length)
+  .join("|");
+const datePattern = `\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\.\\s?\\d{1,2}\\.\\s?(?:\\d{4}|\\d{2})|\\d{1,2}\\.?\\s?(?:${monthPattern})\\.?\\s?\\d{4}`;
 export function parseDate(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const de = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(value.trim());
-  const iso = de ? `${de[3]}-${de[2]?.padStart(2, "0")}-${de[1]?.padStart(2, "0")}` : value.trim();
+  const text = value.trim().toLowerCase();
+  const numeric = /^(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4}|\d{2})$/.exec(text);
+  const named = new RegExp(`^(\\d{1,2})\\.?\\s?(${monthPattern})\\.?\\s?(\\d{4})$`).exec(text);
+  const [, day = "", month = "", year = ""] = numeric ?? named ?? [];
+  const monthNumber = named
+    ? String(months.findIndex((names) => names.includes(month)) + 1)
+    : month;
+  const iso =
+    numeric || named
+      ? `${year.padStart(4, "20")}-${monthNumber.padStart(2, "0")}-${day.padStart(2, "0")}`
+      : text;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
   const date = new Date(`${iso}T00:00:00.000Z`);
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === iso ? iso : null;
+}
+/** Returns an http(s) URL Paperless accepts, adding the scheme a printed address omits. */
+export function parseUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  const url = /^[a-z][a-z\d+.-]*:/i.test(text) ? text : `https://${text}`;
+  if (/\s/.test(url) || url.length > 200 || !URL.canParse(url)) return null;
+  const parsed = new URL(url);
+  return ["http:", "https:"].includes(parsed.protocol) && parsed.hostname.includes(".")
+    ? url
+    : null;
 }
 export function parseMoney(value: unknown): string | null {
   if (typeof value !== "string" && typeof value !== "number") return null;
@@ -85,6 +123,18 @@ function validateValue(
         valid:
           typeof value === "string" && value.length <= Math.min(definition.maxLength ?? 128, 128),
       };
+    case "longtext":
+      return {
+        value: typeof value === "string" ? value.trim() : value,
+        valid:
+          typeof value === "string" &&
+          value.trim() !== "" &&
+          value.length <= (definition.maxLength ?? 10_000),
+      };
+    case "url": {
+      const url = parseUrl(value);
+      return { value: url, valid: url !== null };
+    }
     case "select": {
       const options =
         catalog.custom_fields.find((field) => field.name === definition.name)?.extra_data
@@ -104,9 +154,34 @@ function valueInQuote(value: unknown, kind: OpenField["kind"], quote: string): b
       whitespace(quote).toLowerCase().includes(whitespace(value).toLowerCase())
     );
   if (kind === "date")
-    return [...quote.matchAll(/\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b/g)].some(
+    return [...quote.matchAll(new RegExp(`(?<![\\d.])(?:${datePattern})(?!\\d)`, "gi"))].some(
       (match) => parseDate(match[0]) === value,
     );
+  if (kind === "longtext") {
+    // Table and emphasis markers from OCR Markdown are layout, not content.
+    const plain = (text: string) => whitespace(text.replace(/[|*#]+/g, " ")).toLowerCase();
+    const source = plain(quote);
+    return (
+      typeof value === "string" &&
+      value
+        .split("\n")
+        .map(plain)
+        .every((line) => source.includes(line))
+    );
+  }
+  if (kind === "url") {
+    const bare = (text: string) =>
+      text
+        .replace(/^https?:\/\//i, "")
+        .replace(/[.,;:/]+$/, "")
+        .toLowerCase();
+    return (
+      typeof value === "string" &&
+      [
+        ...quote.matchAll(/(?<![@\w.-])(?:https?:\/\/)?[\w-]+(?:\.[\w-]+)+(?:[/?#][^\s<>"|)]*)?/gi),
+      ].some((match) => bare(match[0]) === bare(value))
+    );
+  }
   const number = Number(value);
   if (value === null || !Number.isFinite(number)) return false;
   const forms = new Set([String(number)]);
@@ -125,6 +200,12 @@ function valueInQuote(value: unknown, kind: OpenField["kind"], quote: string): b
   }
   return [...quote.matchAll(/[-+]?\d+(?:[.,]\d+)*/g)].some((match) => forms.has(match[0]));
 }
+const createdDefinition: OpenField = {
+  name: "created",
+  kind: "date",
+  required: false,
+  semanticCheck: true,
+};
 export async function gate(
   ctx: Context,
   ocr: string,
@@ -132,12 +213,16 @@ export async function gate(
   layer2: Candidate[],
   catalog: Catalog,
   definitions: OpenField[],
+  added?: string,
 ): Promise<Candidate[]> {
   const output: Candidate[] = [];
   for (const field of extracted) {
     const checks: Record<string, unknown> = {};
     const window = field.evidenceQuote ? groundedWindow(ocr, field.evidenceQuote) : null;
-    const definition = definitions.find((entry) => `custom:${entry.name}` === field.field);
+    const definition =
+      field.field === "created"
+        ? createdDefinition
+        : definitions.find((entry) => `custom:${entry.name}` === field.field);
     const missing = field.value === null || field.value === "not_applicable";
     let passed = missing ? !(definition?.required ?? false) : window !== null;
     checks.grounded = missing || window !== null;
@@ -147,13 +232,18 @@ export async function gate(
       value = checked.value;
       passed &&= checked.valid;
       checks.typeValid = checked.valid;
-      const custom = catalog.custom_fields.find((entry) => entry.name === definition.name);
-      checks.customFieldId = custom?.id;
-      passed &&= custom !== undefined;
-      if (
-        !missing &&
-        ["date", "monetary", "string", "integer", "float"].includes(definition.kind)
-      ) {
+      if (definition === createdDefinition) {
+        // A document cannot be issued after it was filed.
+        if (!missing && added && String(value) > added.slice(0, 10)) {
+          passed = false;
+          checks.reason = "Date is later than the import";
+        }
+      } else {
+        const custom = catalog.custom_fields.find((entry) => entry.name === definition.name);
+        checks.customFieldId = custom?.id;
+        passed &&= custom !== undefined;
+      }
+      if (!missing && definition.kind !== "select" && definition.kind !== "boolean") {
         checks.valueInQuote =
           checked.valid && valueInQuote(value, definition.kind, field.evidenceQuote ?? "");
         passed &&= checks.valueInQuote === true;
@@ -161,6 +251,15 @@ export async function gate(
     } else if (field.field.startsWith("custom:")) {
       passed = false;
       checks.reason = "Field is outside applicable document type schema";
+    }
+    if (field.field === "storage_path" && !missing) {
+      const entity = catalog.storage_paths.find(
+        (entry) => String(entry.id) === String(value) || entry.name === value,
+      );
+      passed &&= Boolean(entity);
+      value = entity?.id ?? null;
+      checks.typeValid = Boolean(entity);
+      checks.displayValue = entity?.name;
     }
     let newEntity = field.newEntity;
     const entityKind =
@@ -182,15 +281,8 @@ export async function gate(
     }
     if (newEntity && entityKind) {
       const normalized = normalize(newEntity.name);
-      const aliases = ctx.db
-        .prepare(
-          "SELECT * FROM aliases WHERE entity_kind=? AND normalized_alias=? AND key_kind='name'",
-        )
-        .all(entityKind, normalized) as Alias[];
       const existing = entitiesOf(catalog, entityKind).find(
-        (entry) =>
-          normalize(entry.name) === normalized ||
-          aliases.some((alias) => alias.canonical_id === entry.id),
+        (entry) => normalize(entry.name) === normalized,
       );
       if (existing) {
         value = entityKind === "tag" ? true : existing.id;
@@ -215,7 +307,10 @@ export async function gate(
     }
     const previous = layer2.find((entry) => entry.field === field.field);
     const closed =
-      entityKind !== undefined || definition?.kind === "select" || definition?.kind === "boolean";
+      entityKind !== undefined ||
+      field.field === "storage_path" ||
+      definition?.kind === "select" ||
+      definition?.kind === "boolean";
     const needsSemantic =
       !missing &&
       (definition?.semanticCheck ||
@@ -225,7 +320,7 @@ export async function gate(
       const decision = await ctx.jev.noul(
         window,
         "Does the source text support " +
-          field.field +
+          (definition === createdDefinition ? "document issue date" : field.field) +
           " = " +
           JSON.stringify(newEntity?.name ?? checks.displayValue ?? value) +
           "?",

@@ -24,6 +24,8 @@ const label = (c: Change) =>
   c.field_name
     .replace(/^custom:/, "")
     .replace(/^tag:/, "Tag: ")
+    .replace(/^link:(.*):\d+$/, "$1: add link")
+    .replace(/^created$/, "document date")
     .replaceAll("_", " ");
 export function ReviewSummary({ data, oob = false }: { data: ReviewData; oob?: boolean }) {
   const waiting = waitingIds(data),
@@ -254,9 +256,10 @@ function Field({
   multiple: boolean;
 }) {
   const checks = parseJson<Record<string, unknown>>(c.check_results_json, {});
+  const isLink = c.field_name.startsWith("link:");
   const semantic = checks.semantic as { value: boolean; confidence: number } | undefined;
   const doc = data.documents.get(Number(c.doc_id));
-  const text = doc?.content ?? data.sources.get(Number(c.doc_id))?.ocr_text ?? "";
+  const text = doc?.content ?? "";
   const current = doc
     ? fieldValue(doc, c.field_name, checks)
     : parseJson(c.original_value_json, null);
@@ -284,9 +287,11 @@ function Field({
         <p class="field-value">
           {display(checks.displayValue ?? parseJson(c.proposed_value_json, null))}
           <small>
-            {current === null || current === ""
-              ? "Paperless has no value yet"
-              : `Paperless has ${display(current)}`}
+            {isLink
+              ? String(checks.reason ?? "")
+              : current === null || current === ""
+                ? "Paperless has no value yet"
+                : `Paperless has ${display(current)}`}
             {checks.humanConflict ? ", set outside this service" : ""}
           </small>
         </p>
@@ -303,7 +308,7 @@ function Field({
                 checks.typeValid === false
                   ? "The proposed value does not fit the field schema. Reject it and request fresh extraction."
                   : checks.grounded === false
-                    ? "The quote was not found word for word in the OCR text."
+                    ? "The quote was not found word for word in the document text."
                     : "The recorded evidence and format checks passed."
               }
             />
@@ -320,7 +325,8 @@ function Field({
               <Scale p={semantic.confidence} t={data.config.jev.thresholds.semanticCheck} />
             </Gate>
           ) : (
-            c.confidence !== null && (
+            c.confidence !== null &&
+            !isLink && (
               <Gate
                 state={checks.candidatePassed === true ? "pass" : "skip"}
                 title="Candidate confidence"
@@ -332,9 +338,11 @@ function Field({
                       ? data.config.jev.thresholds.documentType
                       : c.field_name === "correspondent"
                         ? data.config.jev.thresholds.correspondent
-                        : c.field_name.startsWith("tag:")
-                          ? data.config.jev.thresholds.tag
-                          : data.config.jev.thresholds.customField
+                        : c.field_name === "storage_path"
+                          ? data.config.jev.thresholds.storagePath
+                          : c.field_name.startsWith("tag:")
+                            ? data.config.jev.thresholds.tag
+                            : data.config.jev.thresholds.customField
                   }
                   label="Candidate confidence"
                 />
@@ -642,10 +650,8 @@ export function ReviewPage({
       )}
       <Part id="docs" title="Documents" lead>
         <p>
-          {data.config.stagingMode === "dependency_aware"
-            ? "Independent fields that passed every check are already saved in Paperless."
-            : "Document staging holds all proposed fields until their dependencies are resolved."}{" "}
-          Below is what was held back, with the passage it was read from.
+          Independent fields that passed every check are already saved in Paperless. Below is what
+          was held back, with the passage it was read from.
         </p>
       </Part>
       <Documents data={data} />

@@ -66,13 +66,6 @@ describe("dependency-aware apply", () => {
     expect(fixture.docs.get(1)?.title).toBe("");
     expect(staged().map((change) => change.field_name)).toContain("title");
   });
-  it("stages the whole document in document staging mode", async () => {
-    fixture = new Fixture((config) => {
-      config.stagingMode = "document";
-    });
-    await applyCandidates(fixture.ctx, 1, [type, { ...correspondent, passed: false }]);
-    expect(fixture.docs.get(1)?.document_type).toBeNull();
-  });
   it("preserves human fields after DB loss and after a recorded service write", async () => {
     fixture = new Fixture();
     fixture.docs.set(1, document(1, { title: "Human title" }));
@@ -98,6 +91,53 @@ describe("dependency-aware apply", () => {
       { field: "title", value: "Second", confidence: 1, passed: true },
     ]);
     expect(fixture.docs.get(1)?.title).toBe("Second");
+  });
+  it("replaces the import-day fallback date but holds any other date for review", async () => {
+    fixture = new Fixture();
+    const created: Candidate = {
+      field: "created",
+      value: "2026-11-02",
+      passed: true,
+      confidence: 1,
+    };
+    await applyCandidates(fixture.ctx, 1, [type, created]);
+    expect(fixture.docs.get(1)?.created).toBe("2026-11-02");
+    fixture.docs.set(2, document(2, { created: "2026-10-30" }));
+    await applyCandidates(fixture.ctx, 2, [type, created]);
+    expect(fixture.docs.get(2)?.created).toBe("2026-10-30");
+    expect(staged()).toMatchObject([{ doc_id: 2, field_name: "created" }]);
+  });
+  it("sets a storage path and never proposes to clear an existing value", async () => {
+    fixture = new Fixture();
+    await applyCandidates(fixture.ctx, 1, [
+      type,
+      { field: "storage_path", value: 7, passed: true, confidence: 1 },
+    ]);
+    expect(fixture.docs.get(1)?.storage_path).toBe(7);
+    const doc = fixture.docs.get(1);
+    if (doc) doc.custom_fields = [{ field: 103, value: "human" }];
+    await applyCandidates(fixture.ctx, 1, [
+      type,
+      { field: "storage_path", value: null, passed: true, confidence: 1 },
+      {
+        field: "custom:invoice_number",
+        value: null,
+        passed: true,
+        confidence: 1,
+        checks: { customFieldId: 103 },
+      },
+    ]);
+    expect(fixture.docs.get(1)).toMatchObject({
+      storage_path: 7,
+      custom_fields: [{ field: 103, value: "human" }],
+    });
+    expect(staged()).toHaveLength(0);
+  });
+  it("replaces held values from an earlier run instead of offering both", async () => {
+    fixture = new Fixture();
+    for (const value of [1, 5])
+      await applyCandidates(fixture.ctx, 1, [type, { ...correspondent, value, passed: false }]);
+    expect(staged()).toMatchObject([{ field_name: "correspondent", proposed_value_json: "5" }]);
   });
   it("preserves unrelated custom fields in the combined metadata patch", async () => {
     fixture = new Fixture();
@@ -132,6 +172,24 @@ describe("dependency-aware apply", () => {
   });
 });
 describe("review and shared entity proposals", () => {
+  it("requests another run when an approved type brings its own fields", async () => {
+    fixture = new Fixture((config) => {
+      config.documentTypes.Invoice = {
+        openFields: [{ name: "total", kind: "monetary", required: false, semanticCheck: false }],
+        selectFields: [],
+      };
+    });
+    await applyCandidates(fixture.ctx, 1, [
+      { ...type, passed: false },
+      { ...correspondent, passed: false },
+    ]);
+    await approveReview(fixture.ctx, 1);
+    expect(fixture.docs.get(1)).toMatchObject({ document_type: 2, correspondent: 1 });
+    expect(fixture.docs.get(1)?.tags).toEqual([99, 10]);
+    // The follow-up run must not replace what the reviewer just approved.
+    await applyCandidates(fixture.ctx, 1, [type, { ...correspondent, value: 5 }]);
+    expect(fixture.docs.get(1)?.correspondent).toBe(1);
+  });
   it("rejects read-back verification failures so they leave the review queue", async () => {
     fixture = new Fixture();
     fixture.fail = (_url, init) =>

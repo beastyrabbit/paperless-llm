@@ -3,7 +3,7 @@ import { operator, site } from "./shared.js";
 
 const privacyDocument: BilingualDocument = {
   title: text("Datenschutzerklärung", "Privacy Policy"),
-  updated: site.updated,
+  updated: { de: "24.12.2026", en: "24 December 2026" },
   sections: [
     {
       id: "controller",
@@ -194,37 +194,6 @@ const privacyDocument: BilingualDocument = {
           text(
             "Die Anwendung speichert extrahierte Texte, Analyseergebnisse und den Verarbeitungsverlauf auf der eigenen Infrastruktur des Verantwortlichen. Diese Daten werden bis zu 10 Jahre aufbewahrt.",
             "The application stores extracted text, analysis results and processing history on the controller's own infrastructure. This data is kept for up to 10 years.",
-          ),
-        ),
-      ],
-    },
-    {
-      id: "mistral",
-      heading: text(
-        "Weitergabe an Mistral AI zur Texterkennung",
-        "Transfer to Mistral AI for text recognition",
-      ),
-      body: [
-        paragraph(
-          text(
-            "Ist die Texterkennung (OCR) aktiviert, werden Dokumentinhalte zur Texterkennung an die Mistral AI SAS, 15 rue des Halles, 75001 Paris, Frankreich, übermittelt. Dies erfolgt im Rahmen der im Abschnitt „Verarbeitung von Dokumenten“ beschriebenen Verarbeitung. Für Speicherung und Verwendung der Daten durch Mistral AI gelten deren ",
-            'When text recognition (OCR) is enabled, document contents are sent to Mistral AI SAS, 15 rue des Halles, 75001 Paris, France, for text recognition. This is part of the processing described in the "Document processing" section. Mistral AI\'s storage and use of the data are governed by its ',
-          ),
-          {
-            text: text("Datenschutzerklärung", "privacy policy"),
-            href: "https://legal.mistral.ai/terms/privacy-policy",
-          },
-          text(" und ", " and "),
-          {
-            text: text("Bedingungen", "terms"),
-            href: "https://legal.mistral.ai/terms/commercial-terms-of-service",
-          },
-          text("."),
-        ),
-        paragraph(
-          text(
-            "Soweit Dienstleister von Mistral AI Daten außerhalb der EU verarbeiten, verwendet Mistral AI nach eigenen Angaben Standardvertragsklauseln der EU-Kommission.",
-            "Where Mistral AI's service providers process data outside the EU, Mistral AI states that it uses the European Commission's Standard Contractual Clauses.",
           ),
         ),
       ],

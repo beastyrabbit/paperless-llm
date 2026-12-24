@@ -16,7 +16,17 @@ const model = z.object({ baseUrl: url, model: z.string().min(1) }).strict();
 export const fieldSchema = z
   .object({
     name: z.string().min(1),
-    kind: z.enum(["string", "date", "monetary", "integer", "float", "boolean", "select"]),
+    kind: z.enum([
+      "string",
+      "longtext",
+      "url",
+      "date",
+      "monetary",
+      "integer",
+      "float",
+      "boolean",
+      "select",
+    ]),
     required: z.boolean().default(false),
     semanticCheck: z.boolean().default(false),
     description: z.string().optional(),
@@ -33,19 +43,6 @@ export const configSchema = z
         requestTimeoutMs: z.number().int().positive().default(30_000),
       })
       .strict(),
-    ocr: z
-      .object({
-        enabled: z.boolean().default(false),
-        notBefore: z.iso.date(),
-        maxPagesPerDay: z.number().int().nonnegative().default(100),
-        timeoutMs: z.number().int().positive().max(600_000).default(60_000),
-        perPageTimeoutMs: z.number().int().nonnegative().max(600_000).default(15_000),
-        mistralApiBaseUrl: url.default("https://api.mistral.ai"),
-        mistralModel: z.string().default("mistral-ocr-latest"),
-        versionMode: z.enum(["in_place", "derivative"]).default("in_place"),
-        allowAutoRetryUncertain: z.boolean().default(false),
-      })
-      .strict(),
     jev: z
       .object({
         apiBaseUrl: url.default("https://api.typesafe.ai/v1/systemone"),
@@ -55,19 +52,19 @@ export const configSchema = z
           .object({
             documentType: probability.default(0.9),
             correspondent: probability.default(0.9),
+            storagePath: probability.default(0.9),
             tag: probability.default(0.9),
             customField: probability.default(0.9),
             semanticCheck: probability.default(0.9),
-            consolidation: probability.default(0.98),
           })
           .strict()
           .default({
             documentType: 0.9,
             correspondent: 0.9,
+            storagePath: 0.9,
             tag: 0.9,
             customField: 0.9,
             semanticCheck: 0.9,
-            consolidation: 0.98,
           }),
       })
       .strict()
@@ -78,10 +75,10 @@ export const configSchema = z
         thresholds: {
           documentType: 0.9,
           correspondent: 0.9,
+          storagePath: 0.9,
           tag: 0.9,
           customField: 0.9,
           semanticCheck: 0.9,
-          consolidation: 0.98,
         },
       }),
     llm: z
@@ -106,7 +103,6 @@ export const configSchema = z
         failed: "ai:failed",
         curated: {},
       }),
-    stagingMode: z.enum(["dependency_aware", "document"]).default("dependency_aware"),
     documentTypes: z
       .record(
         z.string(),
@@ -120,6 +116,26 @@ export const configSchema = z
           .strict(),
       )
       .default({}),
+    documentLinks: z
+      .object({
+        enabled: z.boolean().default(false),
+        intervalDays: z.number().int().min(1).max(365).default(7),
+        /** Document-link field name to the fields whose numbers connect documents. */
+        fields: z
+          .record(
+            z.string(),
+            z
+              .object({
+                matchFields: z.array(z.string().min(1)).min(1),
+                minLength: z.number().int().min(4).default(6),
+                maxGroupSize: z.number().int().min(2).max(100).default(10),
+              })
+              .strict(),
+          )
+          .default({}),
+      })
+      .strict()
+      .default({ enabled: false, intervalDays: 7, fields: {} }),
     polling: z
       .object({
         enabled: z.boolean().default(false),

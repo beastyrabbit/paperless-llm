@@ -6,7 +6,6 @@ import { type Config, configSchema } from "./schema.js";
 export type { Config, OpenField, Route } from "./schema.js";
 export interface Secrets {
   paperlessToken?: string;
-  mistralApiKey?: string;
   jevApiKey?: string;
   llmApiKey?: string;
   localLlmApiKey?: string;
@@ -24,24 +23,45 @@ export function canonical(value: unknown): string {
     );
   return JSON.stringify(value);
 }
+// Accepted for one release: v1.0.0 requires `ocr`, so a deployment cannot drop these keys
+// before it runs this version.
+function dropRetiredKeys(value: unknown) {
+  const raw = structuredClone(value) as Record<string, unknown> | null;
+  const retired: string[] = [];
+  const drop = (parent: unknown, key: string, path: string) => {
+    if (!parent || typeof parent !== "object" || !(key in parent)) return;
+    delete (parent as Record<string, unknown>)[key];
+    retired.push(path);
+  };
+  // Dropping "document" silently would start writing fields that used to wait for review.
+  if (raw?.stagingMode === "document")
+    throw new Error("stagingMode: document is no longer supported; remove the key to continue");
+  drop(raw, "stagingMode", "stagingMode");
+  drop(raw, "ocr", "ocr");
+  const jev = raw?.jev as { thresholds?: unknown } | undefined;
+  drop(jev?.thresholds, "consolidation", "jev.thresholds.consolidation");
+  return { raw, retired };
+}
 export function parseConfig(value: unknown) {
-  const config = configSchema.parse(value);
-  return { config, configHash: sha256(canonical(config)) };
+  const { raw, retired } = dropRetiredKeys(value);
+  const config = configSchema.parse(raw);
+  return { config, configHash: sha256(canonical(config)), retired };
 }
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
-  const loaded = parseConfig(
+  const { retired, ...loaded } = parseConfig(
     parse(readFileSync(env.PAPERLESS_LLM_CONFIG ?? "./config.yaml", "utf8")),
   );
+  if (retired.length)
+    console.warn(
+      `Ignoring retired configuration keys: ${retired.join(", ")}. Remove them; the next release rejects them.`,
+    );
   const secrets: Secrets = {
     paperlessToken: env.PAPERLESS_TOKEN,
-    mistralApiKey: env.MISTRAL_API_KEY,
     jevApiKey: env.JEV_API_KEY,
     llmApiKey: env.LLM_API_KEY,
     localLlmApiKey: env.LOCAL_LLM_API_KEY,
   };
   if (!secrets.paperlessToken) throw new Error("PAPERLESS_TOKEN is required");
-  if (loaded.config.ocr.enabled && !secrets.mistralApiKey)
-    throw new Error("MISTRAL_API_KEY is required when OCR is enabled");
   if (loaded.config.polling.enabled && !secrets.jevApiKey)
     throw new Error("JEV_API_KEY is required when polling is enabled");
   return { ...loaded, secrets };

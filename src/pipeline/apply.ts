@@ -1,4 +1,4 @@
-import { type Change, getSource, type Proposal, propose, recordChange } from "../db/store.js";
+import { type Change, type Proposal, propose, recordChange } from "../db/store.js";
 import type { DocumentPatch, PaperlessDocument } from "../paperless/client.js";
 import { empty, equal, json, now, parseJson } from "../util.js";
 import type { Candidate, Context } from "./context.js";
@@ -10,9 +10,14 @@ export function fieldValue(
   field: string,
   checks: Record<string, unknown> = {},
 ): unknown {
+  if (field.startsWith("link:")) {
+    const links = doc.custom_fields.find((entry) => entry.field === checks.customFieldId)?.value;
+    return Array.isArray(links) && links.includes(checks.linkTarget);
+  }
   if (field.startsWith("custom:"))
     return doc.custom_fields.find((entry) => entry.field === checks.customFieldId)?.value ?? null;
   if (field.startsWith("tag:")) return doc.tags.includes(Number(checks.tagId));
+  if (field === "created") return doc.created?.slice(0, 10) ?? null;
   return doc[field] ?? null;
 }
 export async function serviceTags(
@@ -36,12 +41,16 @@ function humanOwned(ctx: Context, doc: PaperlessDocument, field: Candidate) {
   if (empty(current)) return false;
   // False is a meaningful boolean; tags are compared individually, never as a whole array.
   if (field.field.startsWith("tag:") && current === false) return false;
+  // Paperless falls back to the import day when it finds no date in the text.
+  if (field.field === "created" && current === doc.added.slice(0, 10)) return false;
   const last = ctx.db
     .prepare(
       "SELECT * FROM changes WHERE doc_id=? AND field_name=? AND status='applied' AND verified_at IS NOT NULL ORDER BY applied_at DESC, rowid DESC LIMIT 1",
     )
     .get(doc.id, field.field) as Change | undefined;
-  return !last || !equal(current, parseJson(last.proposed_value_json, null));
+  if (!last || !equal(current, parseJson(last.proposed_value_json, null))) return true;
+  // A value someone approved in review is their decision, even though this service wrote it.
+  return parseJson<{ approved?: boolean }>(last.check_results_json, {}).approved === true;
 }
 function addToPatch(
   patch: DocumentPatch,
@@ -50,17 +59,24 @@ function addToPatch(
   value: unknown,
   checks: Record<string, unknown>,
 ) {
-  if (field.startsWith("custom:")) {
+  if (field.startsWith("custom:") || field.startsWith("link:")) {
     const fieldId = Number(checks.customFieldId);
     if (!Number.isSafeInteger(fieldId) || fieldId <= 0) throw new Error("Missing custom field ID");
     patch.custom_fields ??= doc.custom_fields.map((entry) => ({ ...entry }));
     const previous = patch.custom_fields.find((entry) => entry.field === fieldId);
+    if (field.startsWith("link:")) {
+      if (value !== true || !Number.isSafeInteger(checks.linkTarget))
+        throw new Error("Links can only be added");
+      // Paperless adds the link back from the target document by itself.
+      const links = Array.isArray(previous?.value) ? previous.value : [];
+      value = [...links, checks.linkTarget];
+    }
     if (previous) previous.value = value;
     else patch.custom_fields.push({ field: fieldId, value });
   } else if (field === "title") {
     if (typeof value !== "string") throw new Error("Title must be a string");
     patch.title = value;
-  } else if (field === "correspondent" || field === "document_type") {
+  } else if (field === "correspondent" || field === "document_type" || field === "storage_path") {
     if (value !== null && (!Number.isSafeInteger(value) || Number(value) <= 0))
       throw new Error("Entity ID must be a positive integer");
     patch[field] = value as number | null;
@@ -69,12 +85,10 @@ function addToPatch(
     patch.created = value;
   } else if (!field.startsWith("tag:")) throw new Error(`Unsupported document field: ${field}`);
 }
-export async function applyChanges(
-  ctx: Context,
-  docId: number,
-  changes: Change[],
-  explicit = false,
-) {
+export function applyChanges(ctx: Context, docId: number, changes: Change[], explicit = false) {
+  return ctx.paperless.exclusive(() => writeChanges(ctx, docId, changes, explicit));
+}
+async function writeChanges(ctx: Context, docId: number, changes: Change[], explicit: boolean) {
   const current = await ctx.paperless.getDocument(docId);
   const patch: DocumentPatch = {},
     add: number[] = [],
@@ -157,7 +171,7 @@ export async function applyChanges(
           matches ? "applied" : "failed",
           now(),
           matches ? now() : null,
-          json({ ...checks, modifiedAfterApply: verified.modified }),
+          json({ ...checks, ...(explicit ? { approved: true } : {}) }),
           change.id,
         );
       if (!matches) conflicts.push(change.id);
@@ -181,23 +195,26 @@ export async function applyCandidates(ctx: Context, docId: number, fields: Candi
     Number(type.value) <= 0 ||
     Boolean(type.newEntity) ||
     (humanOwned(ctx, doc, type) && !equal(doc.document_type, type.value));
+  // "Not in the document" is no reason to clear a value that Paperless already has.
+  const absent = (field: Candidate) => field.passed && !field.newEntity && field.value === null;
   const blocked = fields.filter(
     (field) =>
       !field.passed ||
       field.newEntity ||
-      (humanOwned(ctx, doc, field) &&
+      (!absent(field) &&
+        humanOwned(ctx, doc, field) &&
         !equal(fieldValue(doc, field.field, field.checks), field.value)),
   );
-  const stageAll = typeBlocked || (ctx.config.stagingMode === "document" && blocked.length > 0);
   const ready: Change[] = [];
+  const kept = new Set<string>();
   for (const field of fields) {
     const current = fieldValue(doc, field.field, field.checks);
+    if (absent(field)) continue;
     if (equal(current, field.value) && !field.newEntity && field.passed) continue;
     let proposal: Proposal | undefined;
     if (field.newEntity)
       proposal = propose(
         ctx.db,
-        "new_entity",
         field.newEntity.kind,
         `new:${field.newEntity.kind}:${normalize(field.newEntity.name)}`,
         { name: field.newEntity.name },
@@ -208,12 +225,12 @@ export async function applyCandidates(ctx: Context, docId: number, fields: Candi
     const templateBlocked = field.templateInputs?.some((input) =>
       blocked.some((entry) => entry.field.replace(/^custom:/, "") === input),
     );
-    const passing = !stageAll && field.passed && !proposal && !conflict && !templateBlocked;
+    const passing = !typeBlocked && field.passed && !proposal && !conflict && !templateBlocked;
     const checks = {
       ...field.checks,
       candidatePassed: field.passed,
       humanConflict: conflict,
-      dependencyBlocked: stageAll || Boolean(templateBlocked),
+      dependencyBlocked: typeBlocked || Boolean(templateBlocked),
       templateInputs: field.templateInputs,
     };
     let change = ctx.db
@@ -235,8 +252,16 @@ export async function applyCandidates(ctx: Context, docId: number, fields: Candi
       });
       change = ctx.db.prepare("SELECT * FROM changes WHERE id=?").get(changeId) as Change;
     }
+    kept.add(change.id);
     if (passing) ready.push(change);
   }
+  // This run replaces what an earlier one left for review, so values cannot contradict.
+  for (const { id } of ctx.db
+    .prepare(
+      "SELECT id FROM changes WHERE doc_id=? AND status IN ('staged','failed') AND field_name NOT LIKE 'link:%'",
+    )
+    .all(docId) as { id: string }[])
+    if (!kept.has(id)) ctx.db.prepare("UPDATE changes SET status='rejected' WHERE id=?").run(id);
   const result = await applyChanges(ctx, docId, ready);
   const staged = (
     ctx.db
@@ -247,6 +272,14 @@ export async function applyCandidates(ctx: Context, docId: number, fields: Candi
   ).count;
   await serviceTags(ctx, docId, staged ? "review" : "clean");
   return { ...result, staged };
+}
+/** A type approved in review has custom fields that no run has looked for yet. */
+async function hasTypeFields(ctx: Context, docId: number) {
+  const { document_type } = await ctx.paperless.getDocument(docId);
+  const types = await ctx.paperless.listEntities("document_type");
+  const schema =
+    ctx.config.documentTypes[types.find((type) => type.id === document_type)?.name ?? ""];
+  return Boolean(schema && schema.openFields.length + schema.selectFields.length);
 }
 export async function approveReview(ctx: Context, docId: number, selected?: string[]) {
   const changes = ctx.db
@@ -360,7 +393,8 @@ export async function approveReview(ctx: Context, docId: number, selected?: stri
       )
       .get(docId) as { count: number }
   ).count;
-  await serviceTags(ctx, docId, remaining ? "review" : "clean");
+  const reprocess = typeResult.applied === 1 && (await hasTypeFields(ctx, docId));
+  await serviceTags(ctx, docId, reprocess ? "requested" : remaining ? "review" : "clean");
   return {
     applied: result.applied + typeResult.applied,
     conflicts: [...typeResult.conflicts, ...result.conflicts],
@@ -383,8 +417,7 @@ export async function resolveProposal(
   const proposal = ctx.db.prepare("SELECT * FROM proposals WHERE id=?").get(proposalId) as
     | Proposal
     | undefined;
-  if (!proposal || proposal.proposal_kind !== "new_entity")
-    throw new Error("Entity proposal not found");
+  if (!proposal) throw new Error("Entity proposal not found");
   if (proposal.status !== "pending") throw new Error("Proposal is already resolved");
   if (resolution === "reject") {
     ctx.db.transaction(() => {
@@ -450,10 +483,4 @@ export async function resolveProposal(
     await approveReview(ctx, docId, selected);
   }
   return { resolved: changes.length };
-}
-export function ocrReady(ctx: Context, docId: number) {
-  return (
-    !ctx.config.ocr.enabled ||
-    ["done", "skipped"].includes(getSource(ctx.db, docId)?.ocr_status ?? "")
-  );
 }

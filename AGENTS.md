@@ -19,8 +19,7 @@ Project context: https://memex.eland-vega.ts.net/pages/projects/paperless-local-
 - Keep configuration and schemas in TypeScript and GitOps YAML. Secrets come only
   from environment variables. Never log provider bodies or raw credentials.
 - Tests mock HTTP and providers. Never call a live AI provider from a test.
-- Preserve the OCR uncertain state and pre-call budget reservation. Never
-  automatically repeat an ambiguous paid request unless explicitly configured.
+- This service performs no OCR. It reads the text Paperless stores.
 - Mutate Paperless tags only through bulk modify_tags deltas.
 - Preserve human edits and unrelated custom fields. Verify remote writes.
 - Run smoke checks during implementation; full verification follows completion.

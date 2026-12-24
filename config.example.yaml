@@ -1,17 +1,8 @@
-# Copy to config.yaml and review the cutoff before enabling OCR.
-# Credentials belong in the environment.
+# Copy to config.yaml. Credentials belong in the environment.
 paperless:
   url: http://paperless:8000
   externalUrl: https://paperless.example.org
   requestTimeoutMs: 30000
-ocr:
-  enabled: false
-  notBefore: "2099-01-01"
-  maxPagesPerDay: 100
-  mistralApiBaseUrl: https://api.mistral.ai
-  mistralModel: mistral-ocr-latest
-  versionMode: in_place
-  allowAutoRetryUncertain: false
 jev:
   apiBaseUrl: https://api.typesafe.ai/v1/systemone
   model: jev-latest
@@ -19,15 +10,15 @@ jev:
   thresholds:
     documentType: 0.9
     correspondent: 0.9
+    storagePath: 0.9
     tag: 0.9
     customField: 0.9
     semanticCheck: 0.9
-    consolidation: 0.98
 llm:
   defaultProvider: cloud
   cloud:
     baseUrl: https://api.openai.com/v1
-    model: gpt-4.1
+    model: gpt-6.1-terra
   local:
     baseUrl: http://aibox:8080/v1
     model: local-model
@@ -38,7 +29,6 @@ tags:
   failed: ai:failed
   curated:
     finance: Financial and banking documents
-stagingMode: dependency_aware
 documentTypes:
   Invoice:
     titleTemplate: "{correspondent} - {invoice_number}"
@@ -56,6 +46,15 @@ documentTypes:
         required: true
         semanticCheck: true
     selectFields: []
+# Weekly job, independent of polling. It links documents that share a number.
+documentLinks:
+  enabled: false
+  intervalDays: 7
+  fields: {}
+  # Related documents:
+  #   matchFields: [invoice_number, contract_number]
+  #   minLength: 6
+  #   maxGroupSize: 10
 polling:
   enabled: false
   intervalMs: 30000

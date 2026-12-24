@@ -135,7 +135,7 @@
 
     /* Supporting inks for machine results */
     --green: #23634a; /* Amtsgrün: confirmed, applied */
-    --ochre: #7a5200; /* uncertain, held */
+    --ochre: #7a5200; /* held */
 
     /* Derived neutrals */
     --scan: #fdfdfb; /* the white of a scanned page and of form fields */
@@ -485,10 +485,9 @@
   }
 
   /* A part is one ruled band of the sheet: heading in the filing margin,
-     content to the right. Slips and merges reuse the same two columns. */
+     content to the right. Slips reuse the same two columns. */
   .part,
-  .slip,
-  .merge {
+  .slip {
     display: grid;
     grid-template-columns: var(--margin-col) minmax(0, 1fr);
     column-gap: var(--gutter);
@@ -503,8 +502,7 @@
     border-bottom: 0;
   }
   .part-margin > p,
-  .slip-margin > p,
-  .merge-margin > p {
+  .slip-margin > p {
     margin-top: var(--s2);
     max-width: 32ch;
     font-size: var(--fs-14);
@@ -531,8 +529,7 @@
     padding-bottom: var(--s4);
     border-bottom: 0;
   }
-  .part-lead + .slip,
-  .part-lead + .merge {
+  .part-lead + .slip {
     padding-top: var(--s4);
   }
 
@@ -551,16 +548,14 @@
       align-items: start;
     }
     .part,
-    .slip,
-    .merge {
+    .slip {
       grid-template-columns: minmax(0, 1fr);
       row-gap: var(--s4);
       background: none;
       padding-block: var(--s5);
     }
     .part-margin > p,
-    .slip-margin > p,
-    .merge-margin > p {
+    .slip-margin > p {
       max-width: 60ch;
     }
     /* Margin facts run side by side once the margin is on top. */
@@ -763,10 +758,6 @@
       0 18%
     );
   }
-  .mark-unsure {
-    background: var(--ochre-mark);
-    transform: rotate(45deg) scale(0.86);
-  }
   .mark-held {
     background: var(--blue);
     border-radius: 1px;
@@ -788,9 +779,6 @@
   }
   .scale-under {
     --scale-ink: var(--red);
-  }
-  .scale-neutral {
-    --scale-ink: var(--ink);
   }
   .scale-bar {
     position: relative;
@@ -818,9 +806,6 @@
     top: -0.2rem;
     bottom: -0.35rem;
     border-left: 2px solid var(--ink);
-  }
-  .scale-plain .scale-bar::after {
-    display: none;
   }
   /* Shows the accepting range instead of a measured value: from --t to 1. */
   .scale-zone .scale-bar::before {
@@ -1041,8 +1026,7 @@
   }
 
   /* ---- review: document slip ---- */
-  .slip-margin,
-  .merge-margin {
+  .slip-margin {
     display: grid;
     gap: var(--s3);
     align-content: start;
@@ -1075,8 +1059,7 @@
     font-weight: 500;
     color: var(--ink-3);
   }
-  .slip-body,
-  .merge-body {
+  .slip-body {
     display: grid;
     gap: var(--s5);
     min-width: 0;
@@ -1229,11 +1212,8 @@
   .cell-main a {
     font-weight: 500;
   }
-  .stage {
-    white-space: nowrap;
-  }
 
-  /* A failed or uncertain run: its reason and its one action sit in a
+  /* A failed run: its reason and its one action sit in a
      second row of the same tbody. */
   .run-flag > tr:first-child > td {
     border-bottom: 0;
@@ -1253,10 +1233,6 @@
     background: var(--red-tint);
     border-left: 3px solid var(--red);
   }
-  .reason-unsure {
-    background: var(--ochre-tint);
-    border-left-color: var(--ochre-mark);
-  }
   .reason-text {
     flex: 1 1 24rem;
     max-width: 78ch;
@@ -1268,7 +1244,7 @@
   /* ---- activity: operational strip ---- */
   .strip {
     display: grid;
-    grid-template-columns: minmax(15rem, 1.5fr) repeat(4, minmax(7.5rem, 0.6fr)) minmax(12rem, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     border-bottom: 1px solid var(--line);
   }
   .strip-cell {
@@ -1310,41 +1286,16 @@
   a.strip-cell:focus-visible {
     outline-offset: -3px;
   }
-  .strip .scale {
-    max-width: none;
-    margin-block: 0.15rem;
-  }
-  @media (max-width: 68rem) {
-    .strip {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-    }
-    .strip-cell {
-      padding-inline: var(--s4);
-    }
-    .strip-budget,
-    .strip-reconcile {
-      grid-column: 1 / -1;
-      padding-inline: var(--pad);
-    }
-    .strip-count {
-      border-top: 1px solid var(--line);
-    }
-    .strip-count:nth-child(2) {
-      border-left: 0;
-      padding-left: var(--pad);
-    }
-    .strip-reconcile {
-      border-left: 0;
-      border-top: 1px solid var(--line);
-    }
-  }
   @media (max-width: 36rem) {
     .strip {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-columns: minmax(0, 1fr);
     }
-    .strip-count:nth-child(4) {
+    .strip-cell {
+      padding-inline: var(--pad);
       border-left: 0;
-      padding-left: var(--pad);
+    }
+    .strip-cell + .strip-cell {
+      border-top: 1px solid var(--line);
     }
   }
 
@@ -1407,123 +1358,6 @@
   .seg small {
     font-weight: 400;
     opacity: 0.8;
-  }
-
-  /* ---- consolidation ---- */
-  .merge-map {
-    display: grid;
-    grid-template-columns: minmax(0, 1.25fr) 2.5rem minmax(0, 1fr);
-    align-items: stretch;
-  }
-  .merge-from {
-    display: grid;
-    gap: var(--s4);
-  }
-  .merge-kind {
-    font-size: var(--fs-18);
-    font-weight: 600;
-    line-height: 1.3;
-    color: var(--ink);
-  }
-  .merge-name {
-    display: grid;
-    gap: var(--s2);
-    padding: var(--s3) var(--s4);
-    background: var(--scan);
-    border: 1px solid var(--line);
-    min-width: 0;
-  }
-  .merge-name h4 {
-    font-family: var(--font-text);
-    font-size: var(--fs-18);
-    color: var(--ink);
-  }
-  .merge-name h4 small {
-    font-weight: 400;
-    color: var(--ink-2);
-    white-space: nowrap;
-  }
-  /* The brace that gathers the retiring names into one. */
-  .merge-join {
-    position: relative;
-    margin: 1.4rem 0;
-    border: 1.5px solid var(--ink);
-    border-left: 0;
-    border-radius: 0 8px 8px 0;
-    width: 1.25rem;
-  }
-  .merge-join::after {
-    content: "";
-    position: absolute;
-    left: 100%;
-    top: 50%;
-    width: 1.25rem;
-    border-top: 1.5px solid var(--ink);
-  }
-  .merge-into {
-    align-self: center;
-    display: grid;
-    gap: var(--s1);
-    padding: var(--s4);
-    background: var(--scan);
-    border: 1.5px solid var(--ink);
-  }
-  .merge-into h4 {
-    font-family: var(--font-text);
-    font-size: var(--fs-21);
-    color: var(--ink);
-  }
-  .merge-into p {
-    font-size: var(--fs-14);
-    color: var(--ink-2);
-  }
-  .refcheck {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 0 0.6rem;
-    align-items: baseline;
-    padding: 0.6rem 0.85rem;
-    font-size: var(--fs-14);
-    background: var(--green-tint);
-    border-left: 3px solid var(--green);
-  }
-  .refcheck b {
-    font-weight: 600;
-  }
-  .refcheck ul {
-    grid-column: 2;
-    margin-top: 0.2rem;
-    padding-left: 1.1rem;
-    list-style: disc;
-  }
-  .refcheck-warn {
-    background: var(--ochre-tint);
-    border-left-color: var(--ochre-mark);
-  }
-  @media (max-width: 44rem) {
-    .merge-map {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 0;
-    }
-    .merge-join {
-      width: auto;
-      height: 1.25rem;
-      margin: 0 1.4rem;
-      border: 1.5px solid var(--ink);
-      border-top: 0;
-      border-radius: 0 0 8px 8px;
-    }
-    .merge-join::after {
-      left: 50%;
-      top: 100%;
-      width: 0;
-      height: 1rem;
-      border-top: 0;
-      border-left: 1.5px solid var(--ink);
-    }
-    .merge-into {
-      margin-top: 1rem;
-    }
   }
 
   /* ---- configuration ---- */
@@ -1755,9 +1589,6 @@
     }
     .ledger-stack .num {
       text-align: left;
-    }
-    .ledger-stack .stage {
-      white-space: normal;
     }
     .ledger-stack .run-flag > tr:first-child {
       border-bottom: 0;

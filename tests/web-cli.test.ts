@@ -7,7 +7,6 @@ import {
   type Proposal,
   propose,
   recordChange,
-  saveSource,
   updateJob,
 } from "../src/db/store.js";
 import { applyCandidates } from "../src/pipeline/apply.js";
@@ -30,7 +29,7 @@ describe("Hono application", () => {
     const app = createApp(fixture.ctx);
     expect(
       (
-        await app.request("http://evil.test/actions/review/1/approve", {
+        await app.request("http://evil.test/review/documents/1/approve", {
           method: "POST",
           headers: { Host: "evil.test", Origin: "http://evil.test" },
         })
@@ -39,7 +38,7 @@ describe("Hono application", () => {
     expect(fixture.docs.get(1)?.title).toBe("");
     expect(
       (
-        await app.request("http://paperless-llm.test/actions/review/1/approve", {
+        await app.request("http://paperless-llm.test/review/documents/1/approve", {
           method: "POST",
           headers: { Host: "evil.test", Origin: "http://evil.test" },
         })
@@ -47,7 +46,7 @@ describe("Hono application", () => {
     ).toBe(403);
     expect(
       (
-        await app.request("http://paperless-llm.test/actions/review/1/approve", {
+        await app.request("http://paperless-llm.test/review/documents/1/approve", {
           method: "POST",
           headers: { Host: "paperless-llm.test", Origin: "http://paperless-llm.test" },
         })
@@ -61,18 +60,22 @@ describe("Hono application", () => {
     });
     const app = createApp(fixture.ctx);
     expect(
-      (await app.request("http://evil.test/actions/review/1/reject", post({}, "http://evil.test")))
-        .status,
+      (
+        await app.request(
+          "http://evil.test/review/documents/1/reject",
+          post({}, "http://evil.test"),
+        )
+      ).status,
     ).toBe(403);
     for (const host of ["localhost", "127.0.0.1", "[::1]"]) {
       recordChange(fixture.db, { docId: 1, field: "title", original: "", proposed: "Rejected" });
       expect(
-        (await app.request(`http://${host}/actions/review/1/reject`, post({}, `http://${host}`)))
+        (await app.request(`http://${host}/review/documents/1/reject`, post({}, `http://${host}`)))
           .status,
       ).toBe(303);
     }
   });
-  it("highlights quotes across OCR line breaks and repeated whitespace", async () => {
+  it("highlights quotes across line breaks and repeated whitespace", async () => {
     fixture = new Fixture();
     fixture.docs.set(
       1,
@@ -95,7 +98,7 @@ describe("Hono application", () => {
     });
     const app = createApp(fixture.ctx);
     recordChange(fixture.db, { docId: 1, field: "title", original: "", proposed: "Approved" });
-    const response = await app.request("http://paperless-llm.test/actions/review/1/approve", {
+    const response = await app.request("http://paperless-llm.test/review/documents/1/approve", {
       method: "POST",
       headers: { Origin: "https://paperless-llm.test", "X-Forwarded-Proto": "https" },
     });
@@ -128,7 +131,7 @@ describe("Hono application", () => {
   it("renders all empty workbench pages with legal links and redacted credentials", async () => {
     fixture = new Fixture();
     const app = createApp(fixture.ctx, { paperlessToken: "fixture-never-render-me" });
-    for (const path of ["/", "/consolidation", "/activity", "/config"]) {
+    for (const path of ["/", "/activity", "/config"]) {
       const response = await app.request(path);
       expect(response.status).toBe(200);
       const html = await response.text();
@@ -146,23 +149,22 @@ describe("Hono application", () => {
     );
     expect(fixture.calls).toHaveLength(0);
     expect(await (await app.request("/")).text()).toContain("Nothing is held for review.");
-    const consolidation = await (await app.request("/consolidation")).text();
-    expect(consolidation).toContain("No merges proposed.");
-    expect(consolidation).toContain("No merges applied yet.");
+    for (const path of ["/consolidation", "/actions/review/1/approve"])
+      expect((await app.request(path)).status).toBe(404);
     expect(await (await app.request("/activity")).text()).toContain("Nothing has run yet.");
   });
   it("rejects cross-origin, missing-origin, and DNS-rebound hosts on GET and POST while allowing /health", async () => {
     fixture = new Fixture();
     const app = createApp(fixture.ctx);
     expect(
-      (await app.request("/actions/consolidation/scan", post({}, "http://evil.test"))).status,
+      (await app.request("/review/documents/1/reject", post({}, "http://evil.test"))).status,
     ).toBe(403);
-    expect((await app.request("/actions/consolidation/scan", { method: "POST" })).status).toBe(403);
+    expect((await app.request("/review/documents/1/reject", { method: "POST" })).status).toBe(403);
     // Default config binds 0.0.0.0 with empty allowedHosts: non-loopback Host must be rejected on GET and POST.
     expect((await app.request("/", { headers: { Host: "evil.test:3765" } })).status).toBe(403);
     expect(
       (
-        await app.request("/actions/consolidation/scan", {
+        await app.request("/review/documents/1/reject", {
           method: "POST",
           headers: { Host: "evil.test:3765", Origin: "http://evil.test:3765" },
         })
@@ -198,8 +200,7 @@ describe("Hono application", () => {
     expect(page).toContain("&lt;img");
     expect(page).not.toContain("<img src=x>");
     expect(
-      (await app.request("/actions/review/1/approve-selected", post({ changeIds: changeId })))
-        .status,
+      (await app.request("/review/documents/1/approve", post({ changeIds: changeId }))).status,
     ).toBe(303);
     expect(fixture.docs.get(1)?.title).toBe("<script>alert(1)</script>");
     recordChange(fixture.db, {
@@ -208,7 +209,7 @@ describe("Hono application", () => {
       original: "<script>alert(1)</script>",
       proposed: "new",
     });
-    const response = await app.request("/actions/review/1/reject", {
+    const response = await app.request("/review/documents/1/reject", {
       ...post(),
       headers: { Origin: "http://localhost", "HX-Request": "true" },
     });
@@ -219,13 +220,7 @@ describe("Hono application", () => {
     expect(partial).toContain("Rejected");
     expect(partial).not.toContain('id="strip"');
     expect(partial).not.toContain("<html");
-    for (const id of [
-      "count-review",
-      "count-consolidation",
-      "count-activity",
-      "review-summary",
-      "announce",
-    ])
+    for (const id of ["count-review", "count-activity", "review-summary", "announce"])
       expect(partial).toMatch(new RegExp(`id="${id}"[^>]*hx-swap-oob="true"`));
     expect(
       fixture.db.prepare("SELECT * FROM changes WHERE status='staged'").all() as Change[],
@@ -260,7 +255,7 @@ describe("Hono application", () => {
     expect((await app.request("/assets/fonts/fira-sans-400-italic.woff2")).status).toBe(404);
     expect((await app.request("/assets/../../package.json")).status).toBe(404);
   });
-  it("highlights OCR quotes with escaped JSX nodes and shows held and folded saved fields", async () => {
+  it("highlights quotes with escaped JSX nodes and shows held and folded saved fields", async () => {
     fixture = new Fixture();
     const quote = '<img src=x onerror="alert(1)"><script>alert(2)</script>';
     fixture.docs.set(
@@ -322,7 +317,7 @@ describe("Hono application", () => {
   });
   it("opens, searches, closes and submits the inline mapping panel with and without htmx", async () => {
     fixture = new Fixture();
-    const p = propose(fixture.db, "new_entity", "correspondent", "inline-map", { name: "Alias" });
+    const p = propose(fixture.db, "correspondent", "inline-map", { name: "Alias" });
     recordChange(fixture.db, {
       docId: 1,
       proposalId: p.id,
@@ -358,7 +353,7 @@ describe("Hono application", () => {
   it("creates and rejects entity proposals and releases waiting documents", async () => {
     fixture = new Fixture();
     const app = createApp(fixture.ctx);
-    const created = propose(fixture.db, "new_entity", "tag", "new-tag", { name: "New tag" });
+    const created = propose(fixture.db, "tag", "new-tag", { name: "New tag" });
     recordChange(fixture.db, {
       docId: 1,
       proposalId: created.id,
@@ -370,7 +365,7 @@ describe("Hono application", () => {
     const entity = fixture.catalog.tags.find((t) => t.name === "New tag");
     expect(entity).toBeDefined();
     expect(fixture.docs.get(1)?.tags).toContain(entity?.id);
-    const rejected = propose(fixture.db, "new_entity", "correspondent", "reject-name", {
+    const rejected = propose(fixture.db, "correspondent", "reject-name", {
       name: "Rejected name",
     });
     recordChange(fixture.db, {
@@ -384,19 +379,12 @@ describe("Hono application", () => {
     expect(fixture.docs.get(1)?.correspondent).toBeNull();
     expect(fixture.docs.get(1)?.tags).not.toContain(11);
   });
-  it("filters activity with reloadable URLs, shows retry costs, reservations and last reconcile", async () => {
+  it("filters activity with reloadable URLs and retries failed runs in place", async () => {
     fixture = new Fixture();
     const app = createApp(fixture.ctx);
-    const job = enqueue(fixture.db, 1, "ocr", "uncertain-pages", fixture.ctx.configHash);
-    updateJob(fixture.db, job.id, {
-      state: "uncertain",
-      usage_json: JSON.stringify({
-        reservedPages: 7,
-        budgetDate: new Date().toISOString().slice(0, 10),
-      }),
-      last_error: "Paid call outcome unknown",
-    });
-    enqueue(fixture.db, 2, "metadata", "other-job", fixture.ctx.configHash);
+    const job = enqueue(fixture.db, 1, "metadata", "failed-run", fixture.ctx.configHash);
+    updateJob(fixture.db, job.id, { state: "failed", last_error: "Paperless: HTTP 503" });
+    const queued = enqueue(fixture.db, 2, "metadata", "other-job", fixture.ctx.configHash);
     recordChange(fixture.db, {
       docId: 1,
       field: "title",
@@ -404,76 +392,28 @@ describe("Hono application", () => {
       proposed: "Searchable invoice",
       status: "applied",
     });
-    await runCommand(["reconcile"], fixture.ctx);
-    const html = await (
-      await app.request("/activity?status=uncertain&stage=ocr&q=Searchable")
-    ).text();
+    const html = await (await app.request("/activity?status=failed&q=Searchable")).text();
     expect(html).toContain(`id="run-${job.id}"`);
-    expect(html).toContain("Confirm OCR retry");
-    expect(html).toContain("7 pages reserved");
-    expect(html).toContain("Resets at 00:00 UTC");
-    expect(html).not.toContain("Not recorded</p>");
+    expect(html).not.toContain(`id="run-${queued.id}"`);
+    expect(html).toContain("Paperless: HTTP 503");
     const partial = await (
-      await app.request("/activity/runs?status=uncertain&stage=ocr&q=1", {
-        headers: { "HX-Request": "true" },
-      })
+      await app.request("/activity/runs?status=failed&q=1", { headers: { "HX-Request": "true" } })
     ).text();
     expect(partial).not.toContain("<html");
     expect(partial).toContain('id="runs"');
-    expect(await (await app.request("/activity/runs?stage=metadata&q=missing")).text()).toContain(
+    expect(await (await app.request("/activity/runs?q=missing")).text()).toContain(
       "No runs match these filters.",
     );
     expect(await (await app.request("/activity/strip")).text()).toContain('hx-trigger="every 30s"');
-    const retry = await app.request(`/activity/runs/${job.id}/confirm-ocr-retry`, {
-      ...post({ confirm: "retry-may-double-charge" }),
-      headers: { Origin: "http://localhost", "HX-Request": "true" },
-    });
+    const request = { ...post(), headers: { Origin: "http://localhost", "HX-Request": "true" } };
+    const retry = await app.request(`/activity/runs/${job.id}/retry`, request);
     expect(retry.status).toBe(200);
     const retryHtml = await retry.text();
     expect(retryHtml).toContain("Queued");
     expect(retryHtml).toContain('id="strip"');
     expect(retryHtml).not.toContain('id="review-summary"');
     expect(getJob(fixture.db, job.id)?.state).toBe("queued");
-  });
-  it("blocks referenced merges, rechecks them, approves, and undoes by batch ID", async () => {
-    fixture = new Fixture();
-    fixture.catalog.correspondents.push({ id: 3, name: "Acme AG" });
-    fixture.docs.set(1, document(1, { correspondent: 3 }));
-    const p = propose(
-      fixture.db,
-      "merge",
-      "correspondent",
-      "merge-ui",
-      { canonicalId: 1, retiredIds: [3], names: { "1": "Acme GmbH", "3": "Acme AG" } },
-      0.999,
-    );
-    fixture.references.mail_rules = [{ id: 8, assign_correspondent: 3 }];
-    const app = createApp(fixture.ctx);
-    const html = await (await app.request("/consolidation")).text();
-    expect(html).toContain("refcheck refcheck-warn");
-    expect(html).toContain('disabled="" aria-describedby=');
-    expect((await app.request(`/consolidation/proposals/${p.id}/approve`, post())).status).toBe(
-      409,
-    );
-    expect(fixture.docs.get(1)?.correspondent).toBe(3);
-    fixture.references.mail_rules = [];
-    const request = { ...post(), headers: { Origin: "http://localhost", "HX-Request": "true" } };
-    const recheck = await (
-      await app.request(`/consolidation/proposals/${p.id}/recheck`, request)
-    ).text();
-    expect(recheck).toContain("No workflow, mail rule or saved view");
-    expect((await app.request(`/consolidation/proposals/${p.id}/approve`, request)).status).toBe(
-      200,
-    );
-    const applied = fixture.db.prepare("SELECT * FROM proposals WHERE id=?").get(p.id) as Proposal;
-    expect(applied.batch_id).toBeTruthy();
-    const page = await (await app.request("/consolidation")).text();
-    expect(page).toContain("Undo merge");
-    expect(page).toContain("hx-confirm=");
-    expect(
-      (await app.request(`/consolidation/merges/${applied.batch_id}/undo`, request)).status,
-    ).toBe(200);
-    expect(fixture.docs.get(1)?.correspondent).not.toBe(1);
+    expect((await app.request(`/activity/runs/${job.id}/retry`, request)).status).toBe(409);
   });
   it("renders active schemas and tag behavior without inventing config or exposing secrets", async () => {
     fixture = new Fixture((c) => {
@@ -495,12 +435,11 @@ describe("Hono application", () => {
     expect(html).toContain('class="redacted"');
     expect(html).toContain("not set");
     expect(html).not.toContain("never-render-");
-    expect(html).toContain("node dist/cli.js consolidate");
-    expect(html).not.toContain("--dry-run");
+    expect(html).toContain("node dist/cli.js calibrate");
+    expect(html).not.toMatch(/mistral|consolidat/i);
   });
-  it("keeps local review evidence visible and disables writes when Paperless is unavailable", async () => {
+  it("keeps the proposed quote visible and disables writes when Paperless is unavailable", async () => {
     fixture = new Fixture();
-    saveSource(fixture.db, { doc_id: 1, ocr_status: "done", ocr_text: "Locally saved evidence" });
     recordChange(fixture.db, {
       docId: 1,
       field: "title",
@@ -512,55 +451,9 @@ describe("Hono application", () => {
     const app = createApp(fixture.ctx);
     const html = await (await app.request("/")).text();
     expect(html).toContain("Paperless did not answer");
-    expect(html).toContain("Locally <mark>saved evidence</mark>");
+    expect(html).toContain("Document text is unavailable.");
+    expect(html).toContain("<q>saved evidence</q>");
     expect(html).toMatch(/hx-post="\/review\/documents\/1\/approve\?all=1" disabled/);
-  });
-  it("polls a running scan and publishes its proposals when it finishes", async () => {
-    fixture = new Fixture();
-    fixture.catalog.correspondents.push({ id: 3, name: "Acme AG" });
-    const app = createApp(fixture.ctx);
-    let release = () => {};
-    const barrier = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    vi.spyOn(fixture.ctx.paperless, "catalog").mockImplementationOnce(async () => {
-      await barrier;
-      return fixture.catalog;
-    });
-    const response = await app.request("/consolidation/scan", {
-      ...post(),
-      headers: { Origin: "http://localhost", "HX-Request": "true" },
-    });
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain('hx-trigger="every 2s"');
-    const running = await (await app.request("/consolidation/scan/status")).text();
-    expect(running).toContain("Scan running");
-    release();
-    // A serialized form action waits for the scan before inspecting its result.
-    await app.request("/review/documents/999/reject", post());
-    const done = await (await app.request("/consolidation/scan/status")).text();
-    expect(done).not.toContain('hx-trigger="every 2s"');
-    expect(done).toContain('id="proposals" hx-swap-oob="true"');
-    expect(done).toContain("Acme AG");
-  });
-  it("requires an explicit uncertain-retry confirmation and accepts ordinary failed retries", async () => {
-    fixture = new Fixture();
-    const app = createApp(fixture.ctx);
-    const job = enqueue(fixture.db, 1, "ocr", "retry", fixture.ctx.configHash);
-    updateJob(fixture.db, job.id, { state: "uncertain" });
-    expect((await app.request(`/actions/jobs/${job.id}/retry`, post())).status).toBe(409);
-    expect((await app.request(`/actions/jobs/${job.id}/confirm-retry`, post())).status).toBe(400);
-    expect(
-      (
-        await app.request(
-          `/actions/jobs/${job.id}/confirm-retry`,
-          post({ confirm: "retry-may-double-charge" }),
-        )
-      ).status,
-    ).toBe(303);
-    expect(getJob(fixture.db, job.id)?.state).toBe("queued");
-    updateJob(fixture.db, job.id, { state: "failed" });
-    expect((await app.request(`/actions/jobs/${job.id}/retry`, post())).status).toBe(303);
   });
   it("maps shared entity proposals through real action endpoints", async () => {
     fixture = new Fixture();
@@ -577,42 +470,30 @@ describe("Hono application", () => {
     ]);
     const proposal = fixture.db.prepare("SELECT * FROM proposals").get() as Proposal;
     expect(
-      (await app.request(`/actions/proposals/${proposal.id}/map`, post({ entityId: "1" }))).status,
+      (await app.request(`/review/names/${proposal.id}/map`, post({ entityId: "1" }))).status,
     ).toBe(303);
     expect(fixture.docs.get(1)?.correspondent).toBe(1);
-    expect((await app.request("/actions/review/not-an-id/approve", post())).status).toBe(400);
-  });
-  it("triggers a consolidation scan and dismisses the resulting merge", async () => {
-    fixture = new Fixture();
-    fixture.catalog.correspondents.push({ id: 3, name: "Acme AG" });
-    const app = createApp(fixture.ctx);
-    expect((await app.request("/actions/consolidation/scan", post())).status).toBe(303);
-    const proposal = fixture.db.prepare("SELECT * FROM proposals").get() as Proposal;
-    expect((await app.request(`/actions/merges/${proposal.id}/dismiss`, post())).status).toBe(303);
-    expect((await app.request(`/actions/merges/${proposal.id}/approve`, post())).status).toBe(409);
+    expect((await app.request("/review/documents/not-an-id/approve", post())).status).toBe(400);
   });
 });
 describe("CLI commands", () => {
-  it("calibrates read-only without Mistral or L3 spend", async () => {
+  it("calibrates read-only without L3 spend and reports Jev usage", async () => {
     fixture = new Fixture();
     fixture.docs.set(1, document(1, { correspondent: 1, document_type: 2 }));
     const report = await runCommand(["calibrate"], fixture.ctx);
     expect(report).toMatchObject({
       documents: 1,
+      jevUsage: { calls: 2, inputTokens: 200, outputTokens: 20 },
       fields: { correspondent: { shortlistRecall: 1, precisionAgainstExistingMetadata: 1 } },
     });
-    expect(fixture.providerCalls("api.mistral.ai")).toHaveLength(0);
     expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
     expect(
       fixture.calls.some((call) => call.url.host === "paperless.test" && call.method !== "GET"),
     ).toBe(false);
   });
-  it("dispatches reconcile, consolidate and undo, and validates command arguments", async () => {
+  it("rejects removed and unknown commands", async () => {
     fixture = new Fixture();
-    expect(await runCommand(["reconcile"], fixture.ctx)).toEqual({ sources: 0 });
-    expect(await runCommand(["consolidate"], fixture.ctx)).toEqual({ proposals: 0 });
-    expect(await runCommand(["undo", "empty"], fixture.ctx)).toMatchObject({ results: [] });
-    await expect(runCommand(["undo"], fixture.ctx)).rejects.toThrow("Usage");
-    await expect(runCommand(["unknown"], fixture.ctx)).rejects.toThrow("Unknown");
+    for (const command of ["reconcile", "consolidate", "undo", "unknown"])
+      await expect(runCommand([command], fixture.ctx)).rejects.toThrow("Unknown");
   });
 });

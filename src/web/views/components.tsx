@@ -32,14 +32,12 @@ export function Part({
 export function Scale({
   p = 0,
   t = 0,
-  plain = false,
   zone = false,
   label = "Jev probability",
   read,
 }: {
   p?: number;
   t?: number;
-  plain?: boolean;
   zone?: boolean;
   label?: string;
   read?: Child;
@@ -48,7 +46,7 @@ export function Scale({
     threshold = Math.max(0, Math.min(1, t));
   return (
     <div
-      class={`scale${plain ? " scale-neutral scale-plain" : zone ? " scale-zone" : value < threshold ? " scale-under" : ""}`}
+      class={`scale${zone ? " scale-zone" : value < threshold ? " scale-under" : ""}`}
       style={`--p:${value}; --t:${threshold}`}
       role="img"
       aria-label={`${label} ${value.toFixed(2)}, threshold ${threshold.toFixed(2)}`}
@@ -85,7 +83,7 @@ export function Gate({
     </li>
   );
 }
-// OCR and quotes are always escaped JSX text, never interpreted as HTML.
+// Document text and quotes are always escaped JSX text, never interpreted as HTML.
 export function Excerpt({
   text,
   quote,
@@ -105,7 +103,7 @@ export function Excerpt({
     <figure class="excerpt">
       <blockquote lang={lang}>
         {index < 0
-          ? text.slice(start, end) || "No OCR text saved locally."
+          ? text.slice(start, end) || "Document text is unavailable."
           : [
               text.slice(start, index),
               <mark>{text.slice(index, range?.end)}</mark>,
@@ -113,7 +111,7 @@ export function Excerpt({
             ]}
       </blockquote>
       <figcaption>
-        OCR text, lines {line} to {line + text.slice(start, end).split("\n").length - 1}
+        Document text, lines {line} to {line + text.slice(start, end).split("\n").length - 1}
         {quote && index < 0 ? (
           <>
             . Quote not found word for word. Proposed quote: <q>{quote}</q>
@@ -129,7 +127,7 @@ export function Mark({
   kind,
   children,
 }: {
-  kind: "ok" | "fail" | "unsure" | "held" | "none";
+  kind: "ok" | "fail" | "held" | "none";
   children: Child;
 }) {
   return (

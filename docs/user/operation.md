@@ -1,31 +1,61 @@
 # Operation
 
-## Spend controls and recovery
+## Processing and recovery
 
-OCR discovery uses `added >= ocr.notBefore`, independently of service tags.
-Set the cutoff to the first date you intend to process. A known Paperless page
-count is required; unknown page counts stop before any paid request.
-The daily budget reserves each document's page count before calling Mistral.
-Reservations include ambiguous calls, since the provider may have billed them.
+The worker processes documents that carry the `ai:requested` tag. It saves each
+step in SQLite, so a retry continues without repeating finished provider calls.
+Network errors and HTTP 408, 429 and 5xx responses are retried with backoff up to
+`polling.maxAttempts`. After that the document gets `ai:failed`; retry it in
+Activity. If the document text changed in the meantime, request processing again.
 
-The worker writes the full result to SQLite before editing Paperless. A pending
-version label identifies incomplete write-back, and a done label follows content
-read-back verification. In-place writes fall back to a byte-distinct PDF version
-when root relabelling returns 400, 404, or 405.
-
-A crash or timeout during paid OCR produces an uncertain job. The default never
-retries it automatically. In Activity, confirm a possible second charge to retry.
-`allowAutoRetryUncertain` is an explicit override of that default.
-
-`reconcile` rebuilds completed sources from done markers without OCR. Pending
-markers without a saved result remain uncertain. After a version-upload response
-is lost, inspect the pending version in Paperless and reconcile before retrying;
-the worker will not blindly create another derivative.
-
-Keep the SQLite database on durable local storage. Back up the database with
-SQLite's backup API or stop the service before copying the database and WAL files.
-DB loss preserves OCR spend markers in Paperless but loses review, undo, and
+Keep the SQLite database on durable local storage. Losing it loses review and
 ownership history. Non-empty metadata then receives human-edit protection.
+
+## Fields
+
+- **Document type:** a type already set in Paperless is used as it is. It decides
+  which custom fields apply.
+- **Date:** Paperless always sets one and falls back to the import day. Only that
+  fallback is replaced automatically. Any other difference waits for review.
+- **Storage path:** chosen from the existing paths. Paths are never created.
+- **Custom fields:** `documentTypes.<type>.openFields` accepts the kinds `string`,
+  `longtext`, `url`, `date`, `monetary`, `integer`, `float`, `boolean` and
+  `select`. Optional fields are read too. A field without a value in the document
+  stays as it is in Paperless. `string` is limited to 128 characters by Paperless.
+- **Type found late:** if only the language model recognises the type, its fields
+  are read in one additional pass. If you approve the type in review, the document
+  is requested again so that its fields are read.
+
+A new run replaces the values an earlier run left for review. Values you approved
+in review are treated like your own edits.
+
+## Document links
+
+The link job is separate from metadata processing. It has its own schedule, runs
+even with polling disabled, and calls no AI provider. A failure affects neither
+import nor metadata.
+
+```yaml
+documentLinks:
+  enabled: true
+  intervalDays: 7
+  fields:
+    Related documents: # custom field of type "document link"
+      matchFields: [invoice_number, contract_number]
+      minLength: 6
+      maxGroupSize: 10
+```
+
+Two documents belong together if a number from a `matchFields` field of one
+appears in the text or in the same kind of field of the other. If both have the
+same correspondent, the link is written. Otherwise it waits in Review. Numbers
+shorter than `minLength` or shared by more than `maxGroupSize` documents are
+ignored, which keeps customer numbers from linking everything.
+
+The job only adds links. It does not repeat a link you rejected or removed.
+Documents that wait for metadata processing are left for the next run. Runs appear
+in Activity. A failed run is repeated after one day. Try the rules first with
+`node dist/cli.js links --dry-run`.
 
 ## Review
 
@@ -33,26 +63,26 @@ Jev picks from bounded catalog shortlists. New entities are proposals, never
 automatic creations. Approving or mapping one proposal resolves its waiting
 documents. Rejected entity names remain deduplicated.
 
-Dependency-aware staging holds every field if the document type is unresolved.
-Once the type passes, independent passing fields can apply. Titles wait for
-their template inputs. Document staging holds the entire proposal whenever any
-field needs review. A second read before writes catches edits made since staging.
+Every field is held if the document type is unresolved. Once the type passes,
+independent passing fields can apply. Titles wait for their template inputs. A
+second read before writes catches edits made since staging.
 
 Review approvals use the staged original value as a precondition. If someone
 changed it in Paperless after staging, the service keeps the staged item instead
 of overwriting the newer value. Unrelated tags and custom fields are preserved.
 
-## Consolidation
+## Upgrading from 1.0.0
 
-Scans compare normalized names, trigrams, and aliases. Every proposed member is
-checked directly against the canonical entity. Approval records each reassignment
-under one batch. Reference checks are conservative: an opaque matching reference
-can keep the retired entity with a warning.
+OCR and catalog consolidation were removed. The configuration keys `ocr`,
+`stagingMode: dependency_aware` and `jev.thresholds.consolidation` are ignored
+with a startup warning for one release. Remove them after the new version runs,
+not before: 1.0.0 requires `ocr`. `stagingMode: document` stops startup, because
+ignoring it would write fields that used to wait for review. `MISTRAL_API_KEY`
+is no longer read.
 
-Undo reverses recorded fields only when their current values still match the
-merge. If an entity was deleted, undo recreates it with native matching disabled;
-Paperless can assign a new ID. The response lists exact per-change outcomes.
-Externally modified fields are skipped.
+The database migration deletes OCR state, aliases, merge proposals and catalog
+jobs. Metadata jobs, name proposals and verified field changes are kept. Version
+1.0.0 cannot open the migrated database.
 
 ## Deployment
 

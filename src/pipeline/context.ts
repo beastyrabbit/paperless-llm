@@ -4,7 +4,6 @@ import type { EntityKind } from "../db/store.js";
 import type { Catalog, PaperlessClient } from "../paperless/client.js";
 import type { JevClient } from "../providers/jev.js";
 import type { LlmClient } from "../providers/llm.js";
-import type { MistralClient } from "../providers/mistral.js";
 
 export interface Context {
   db: DB;
@@ -12,7 +11,6 @@ export interface Context {
   configHash: string;
   secrets?: Secrets;
   paperless: PaperlessClient;
-  mistral: MistralClient;
   jev: JevClient;
   llm: LlmClient;
 }

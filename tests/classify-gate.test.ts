@@ -2,12 +2,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { OpenField } from "../src/config/index.js";
 import { enqueue, getJob } from "../src/db/store.js";
 import type { Candidate } from "../src/pipeline/context.js";
-import { gate, groundedWindow, parseDate, parseMoney } from "../src/pipeline/gate.js";
+import { gate, groundedWindow, parseDate, parseMoney, parseUrl } from "../src/pipeline/gate.js";
 import { classify, templateTitle } from "../src/pipeline/layer2Classify.js";
 import { extract } from "../src/pipeline/layer3Extract.js";
-import { exactKeys, NONE, normalize, shortlist, UNRESOLVED } from "../src/pipeline/shortlist.js";
+import { NONE, normalize, shortlist, UNRESOLVED } from "../src/pipeline/shortlist.js";
 import { metadata } from "../src/pipeline/worker.js";
-import { id, now } from "../src/util.js";
 import { document, Fixture } from "./helpers.js";
 
 let fixture: Fixture;
@@ -19,41 +18,13 @@ const open = (name: string, kind: OpenField["kind"], semanticCheck = false): Ope
   semanticCheck,
 });
 describe("shortlists and Layer 2", () => {
-  it("extracts checksum-valid IBANs without swallowing a following BIC", () => {
-    expect(exactKeys("Straße 1\nIBAN DE89 3704 0044 0532 0130 00 BIC COBADEFFXXX").iban).toEqual([
-      "de89370400440532013000",
-    ]);
-    expect(exactKeys("CR05 0152 0200 1026 2840 66 BIC TESTBANK").iban).toEqual([
-      "cr05015202001026284066",
-    ]);
-    expect(exactKeys("IBAN DE89 3704 0044 0532 0130 00 BIC COBADEFFXXX").iban).toEqual([
-      "de89370400440532013000",
-    ]);
-    expect(exactKeys("DE88 3704 0044 0532 0130 00 BIC COBADEFFXXX").iban).toEqual([]);
-    expect(
-      exactKeys("AT61 1904 3002 3457 3201; CH93 0076 2011 6238 5295 7; GB82 WEST 1234 5698 7654 32")
-        .iban,
-    ).toEqual(["at611904300234573201", "ch9300762011623852957", "gb82west12345698765432"]);
-    expect(exactKeys("NL91 ABNA 0417 1643 00; FR14 2004 1010 0505 0001 3M02 606").iban).toEqual([
-      "nl91abna0417164300",
-      "fr1420041010050500013m02606",
-    ]);
-  });
-  it("matches aliases as whole words rather than inside other words", () => {
-    fixture = new Fixture();
-    fixture.db
-      .prepare(
-        "INSERT INTO aliases(id,entity_kind,canonical_id,canonical_name,alias_text,normalized_alias,key_kind,created_at) VALUES(?,'correspondent',2,'Bank','ing','ing','name',?)",
-      )
-      .run(id(), now());
+  it("matches entity names as whole words rather than inside other words", () => {
     const entities = [
       { id: 1, name: "Leasing" },
-      { id: 2, name: "Bank" },
+      { id: 2, name: "ING" },
     ];
-    expect(shortlist(fixture.db, "leasing", entities, "correspondent", 1).entities[0]?.id).toBe(1);
-    expect(shortlist(fixture.db, "ING account", entities, "correspondent", 1).entities[0]?.id).toBe(
-      2,
-    );
+    expect(shortlist("leasing", entities, 1).entities[0]?.id).toBe(1);
+    expect(shortlist("ING account", entities, 1).entities[0]?.id).toBe(2);
   });
   it("limits generated template titles to the Paperless maximum", () => {
     fixture = new Fixture((config) => {
@@ -65,60 +36,65 @@ describe("shortlists and Layer 2", () => {
     });
     expect(String(templateTitle(fixture.ctx, [], document(), "Invoice")?.value)).toHaveLength(128);
   });
-  it("prioritizes exact aliases and domains before lexical/trigram ranking", () => {
+  it("uses the document type set in Paperless instead of asking for it", async () => {
     fixture = new Fixture();
-    fixture.db
-      .prepare(
-        "INSERT INTO aliases(id,entity_kind,canonical_id,canonical_name,alias_text,normalized_alias,key_kind,created_at) VALUES(?,'correspondent',2,'Other','acme.test','acme.test','domain',?)",
-      )
-      .run(id(), now());
+    fixture.catalog.document_types.push({ id: 3, name: "Letter" });
+    const doc = document(1, { document_type: 3 });
+    const result = await classify(fixture.ctx, doc, fixture.catalog);
+    expect(result.documentTypeName).toBe("Letter");
+    expect(result.fields[0]).toMatchObject({ field: "document_type", value: 3, passed: true });
+    expect(fixture.providerCalls("jev.test")).toHaveLength(1);
+  });
+  it("offers storage paths with their templates and accepts that none applies", async () => {
+    fixture = new Fixture();
+    fixture.catalog.storage_paths.push({ id: 7, name: "Finance", path: "finance/{{ title }}" });
+    const find = async () =>
+      (await classify(fixture.ctx, document(), fixture.catalog)).fields.find(
+        (field) => field.field === "storage_path",
+      );
+    expect(await find()).toMatchObject({ value: 7, passed: true });
+    expect(JSON.stringify(fixture.calls.at(-1)?.body)).toContain("Finance (finance/{{ title }})");
+    fixture.jev = () => ({
+      type: "choice",
+      choice: NONE,
+      confidence: 0.99,
+      probabilities: { [NONE]: 1 },
+    });
+    expect(await find()).toMatchObject({ value: null, passed: true });
+  });
+  it("ranks names found in the text first and keeps both sentinels", () => {
     const result = shortlist(
-      fixture.db,
       "Acme GmbH\nbilling@acme.test",
       [
-        { id: 1, name: "Acme GmbH" },
-        { id: 2, name: "Other" },
         { id: 3, name: "Unrelated" },
+        { id: 1, name: "Acme GmbH" },
       ],
-      "correspondent",
       1,
     );
-    expect(result.entities[0]?.id).toBe(2);
-    expect(Object.keys(result.criteria)).toEqual(["2", NONE, UNRESOLVED]);
+    expect(Object.keys(result.criteria)).toEqual(["1", NONE, UNRESOLVED]);
     expect(normalize("Müller GmbH")).toBe(normalize("Mueller AG"));
-    expect(() => shortlist(fixture.db, "", [], "tag", 254)).toThrow();
+    expect(() => shortlist("", [], 254)).toThrow();
   });
   it("limits total choices to 255 with both sentinels", () => {
-    fixture = new Fixture();
     const result = shortlist(
-      fixture.db,
       "Acme",
       Array.from({ length: 500 }, (_, index) => ({ id: index + 1, name: `Entity ${index}` })),
-      "correspondent",
       253,
     );
     expect(Object.keys(result.criteria)).toHaveLength(255);
   });
-  it("takes the L2-only path and deterministic title without an L3 call", async () => {
+  it("builds a deterministic title from classified fields", async () => {
     fixture = new Fixture((config) => {
-      config.ocr.enabled = false;
       config.documentTypes.Invoice = {
         titleTemplate: "{correspondent} {created}",
         openFields: [],
         selectFields: [],
       };
     });
-    const doc = fixture.docs.get(1);
-    if (!doc) throw new Error("fixture");
-    const result = await classify(fixture.ctx, doc, fixture.catalog);
-    expect(result.needsL3).toBe(false);
-    expect(result.fields.find((field) => field.field === "title")?.value).toBe(
-      "Acme GmbH 2026-11-21",
-    );
     const job = enqueue(fixture.db, 1, "metadata", "test", fixture.ctx.configHash);
     await metadata(fixture.ctx, job);
     expect(fixture.docs.get(1)?.title).toBe("Acme GmbH 2026-11-21");
-    expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
+    expect(fixture.providerCalls("cloud.test")).toHaveLength(1);
     expect(getJob(fixture.db, job.id)?.usage_json).toContain('"provider":"jev"');
     expect(fixture.docs.get(1)?.tags).toEqual([99]);
   });
@@ -138,13 +114,9 @@ describe("shortlists and Layer 2", () => {
         expect.objectContaining({ field: "custom:category", value: "option-a", passed: true }),
       ]),
     );
-    expect(result.needsL3).toBe(false);
   });
-  it("requires L3 for unresolved picks and required open fields", async () => {
-    fixture = new Fixture((config) => {
-      config.documentTypes.Invoice = { openFields: [open("total", "monetary")], selectFields: [] };
-    });
-    expect((await classify(fixture.ctx, document(), fixture.catalog)).needsL3).toBe(true);
+  it("keeps every field open when Jev cannot decide", async () => {
+    fixture = new Fixture();
     fixture.jev = () => ({
       type: "choice",
       choice: UNRESOLVED,
@@ -181,6 +153,13 @@ describe("bounded gate", () => {
     ["date", "2026-01-02", "Datum 2.1.2026", true],
     ["date", "2026-01-02", "Datum 2026-01-02", true],
     ["date", "2026-01-02", "Datum 3.1.2026", false],
+    ["date", "2026-01-02", "Berlin, den 2. Januar 2026", true],
+    ["date", "2026-01-02", "Nr. 12.1.2026", false],
+    ["url", "https://www.acme.test/pay", "Zahlen unter www.acme.test/pay.", true],
+    ["url", "https://acme.test", "Mail an info@acme.test", false],
+    ["url", "https://acme.test", "siehe acme.test/pay", false],
+    ["longtext", "Apfel 2 1,00\nBirne 1 0,50", "| Apfel | 2 | 1,00 |\n| Birne | 1 | 0,50 |", true],
+    ["longtext", "Apfel 2 1,00\nKiwi 1 0,50", "| Apfel | 2 | 1,00 |\n| Birne | 1 | 0,50 |", false],
     ["string", "Invoice 123", "INVOICE\n   123", true],
     ["string", "Invoice 123", "Invoice 124", false],
     ["integer", 1234, "Anzahl 1.234", true],
@@ -238,6 +217,10 @@ describe("bounded gate", () => {
   it.each([
     ["21.11.2026", "2026-11-21"],
     ["2024-02-29", "2024-02-29"],
+    ["21. November 2026", "2026-11-21"],
+    ["3. März 2026", "2026-03-03"],
+    ["1. Dez. 2026", "2026-12-01"],
+    ["5.1.26", "2026-01-05"],
     ["31.02.2026", null],
     ["11/21/2026", null],
   ])("validates date %s", (input, expected) => expect(parseDate(input)).toBe(expected));
@@ -317,7 +300,70 @@ describe("bounded gate", () => {
     expect(result[0]).toMatchObject({ value: "option-a", passed: true });
     expect(result.slice(1).every((field) => !field.passed)).toBe(true);
   });
-  it("deduplicates proposed names against normalized catalogs and aliases", async () => {
+  it("adds the missing URL scheme and rejects unusable URLs", () => {
+    expect(parseUrl("www.acme.test/a")).toBe("https://www.acme.test/a");
+    expect(parseUrl("http://acme.test")).toBe("http://acme.test");
+    for (const value of [
+      "javascript:alert(1)",
+      "kein link",
+      "acme",
+      `https://a.test/${"x".repeat(200)}`,
+    ])
+      expect(parseUrl(value)).toBeNull();
+  });
+  it("accepts long text beyond 128 characters up to the configured length", async () => {
+    fixture = new Fixture();
+    const value = "Zeile ".repeat(60).trim();
+    const field = { field: "custom:invoice_number", value, evidenceQuote: value, confidence: 1 };
+    const run = (maxLength?: number) =>
+      gate(fixture.ctx, value, [field], [], fixture.catalog, [
+        { ...open("invoice_number", "longtext"), maxLength },
+      ]);
+    expect((await run())[0]).toMatchObject({ value, passed: true });
+    expect((await run(100))[0]?.passed).toBe(false);
+  });
+  it("checks the issue date semantically and rejects dates after the import", async () => {
+    fixture = new Fixture();
+    const run = (value: string, quote: string) =>
+      gate(
+        fixture.ctx,
+        quote,
+        [{ field: "created", value, evidenceQuote: quote, confidence: 1 }],
+        [],
+        fixture.catalog,
+        [],
+        "2026-11-21T10:00:00Z",
+      );
+    expect((await run("2026-11-02", "Berlin, 2. November 2026"))[0]).toMatchObject({
+      field: "created",
+      value: "2026-11-02",
+      passed: true,
+      checks: { semantic: { value: true } },
+    });
+    expect(JSON.stringify(fixture.providerCalls("jev.test")[0]?.body)).toContain(
+      "document issue date",
+    );
+    expect((await run("2026-12-01", "Zahlbar bis 01.12.2026"))[0]).toMatchObject({
+      passed: false,
+      checks: { reason: "Date is later than the import" },
+    });
+  });
+  it("accepts only storage paths from the catalog", async () => {
+    fixture = new Fixture();
+    fixture.catalog.storage_paths.push({ id: 7, name: "Finance", path: "finance/{{ title }}" });
+    const run = (value: number | string) =>
+      gate(
+        fixture.ctx,
+        "Acme invoice",
+        [{ field: "storage_path", value, evidenceQuote: "Acme invoice", confidence: 1 }],
+        [],
+        fixture.catalog,
+        [],
+      );
+    expect((await run("7"))[0]).toMatchObject({ value: 7, passed: true });
+    expect((await run(8))[0]).toMatchObject({ value: null, passed: false });
+  });
+  it("deduplicates proposed names against normalized catalogs", async () => {
     fixture = new Fixture();
     const result = await gate(
       fixture.ctx,
