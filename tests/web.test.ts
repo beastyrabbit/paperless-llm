@@ -8,7 +8,7 @@ import {
   startBackfill,
   syncArchive,
 } from "../src/pipeline/archive.js";
-import { Worker } from "../src/pipeline/worker.js";
+import { claim, Worker } from "../src/pipeline/worker.js";
 import { createApp } from "../src/web/server.js";
 import { explain, newText, previousText, valueText } from "../src/web/text.js";
 import { document, Fixture, respond } from "./helpers.js";
@@ -201,6 +201,28 @@ describe("old documents", () => {
     updateJob(fixture.db, jobs()[0]?.id ?? "", { state: "running", attempts: 1 });
     expect((await post("/altbestand/anhalten")).status).toBe(303);
     expect(jobs()).toMatchObject([{ state: "running" }]);
+  });
+  it("can be started by number or by the address in Paperless", async () => {
+    oldArchive(3);
+    fixture.docs.set(20, document(20, { title: "Rechnung 2", tags: [99] }));
+    const send = (nummer: string) => post("/dokumente/bearbeiten", { nummer });
+    const response = await send(" 2 ");
+    expect(response.headers.get("location")).toBe("/verlauf?q=2&meldung=dokument");
+    const { html } = await page("/verlauf?q=2");
+    expect(html).toContain("Dokument 2");
+    expect(html).not.toContain("Rechnung 2");
+    expect(html).toContain('hx-trigger="every 5s"');
+    expect((await send("https://paperless.test/documents/3/details")).status).toBe(303);
+    expect(jobs().map(({ doc_id }) => doc_id)).toEqual([2, 3]);
+    expect((await send("2")).status).toBe(409);
+    expect((await send("77")).status).toBe(409);
+    expect((await send("Rechnung")).status).toBe(400);
+    // Neither a failed run nor a running batch gets in the way.
+    updateJob(fixture.db, jobs()[0]?.id ?? "", { state: "failed" });
+    startBackfill(fixture.ctx, 5);
+    expect((await send("2")).status).toBe(303);
+    expect(claim(fixture.ctx, "me")?.doc_id).toBe(3);
+    expect(claim(fixture.ctx, "me")?.doc_id).toBe(2);
   });
   it("can be picked by hand, also a second time", async () => {
     oldArchive(3);

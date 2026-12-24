@@ -35,7 +35,7 @@ See the [plugin documentation](../../ocr-plugin/README.md#documents-without-text
 ## Old documents
 
 Documents from before the first start wait until you start them under `/einstellungen`:
-the next one, the next ten, one you pick, or all. Check the first results in `/verlauf`,
+one by its number or its address in Paperless, the next one, the next ten, or all. Check the first results in `/verlauf`,
 which shows every written value, the previous one and the passage it was read from.
 
 Mistral reads each old document again first. The service sets its text to

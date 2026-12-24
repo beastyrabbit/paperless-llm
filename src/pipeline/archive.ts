@@ -1,4 +1,4 @@
-import { enqueue, getJob, type Job } from "../db/store.js";
+import { enqueue, type Job } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
 import { id, now } from "../util.js";
 import type { Context } from "./context.js";
@@ -146,7 +146,7 @@ export function findDocuments(
     .prepare(
       `SELECT * FROM (${DOCUMENTS}) WHERE (@only IS NOT NULL OR @standing='' AND standing<>'offen' OR standing=@standing)
         AND (@only IS NULL OR id=@only)
-        AND (@query='' OR id=@id OR instr(lower(title),lower(@query))>0 OR instr(lower(coalesce(correspondent,'')),lower(@query))>0)
+        AND (@query='' OR id=@id OR @id=-1 AND (instr(lower(title),lower(@query))>0 OR instr(lower(coalesce(correspondent,'')),lower(@query))>0))
         ORDER BY CASE standing WHEN 'fehler' THEN 0 WHEN 'text' THEN 1 WHEN 'laeuft' THEN 2 ELSE 3 END, finished DESC, added DESC
         LIMIT @limit`,
     )
@@ -180,13 +180,12 @@ export function startBackfill(ctx: Context, size: number) {
   })();
   return documents.length;
 }
-/** Processes one document, also if it is finished. False if it is unknown or already in work. */
+/** Processes one document, also if it is finished or failed. False if it is unknown or in work. */
 export function processOne(ctx: Context, docId: number) {
   const [doc] = findDocuments(ctx, { id: docId, limit: 1 });
   if (!doc || ["laeuft", "text"].includes(doc.standing)) return false;
-  const last = doc.metadata_job ? getJob(ctx.db, doc.metadata_job) : undefined;
-  if (last?.state === "failed") return false;
-  enqueue(ctx.db, docId, "metadata", `${BACKFILL}${id()}:${docId}`, ctx.configHash);
+  // Not part of a batch, so it does not wait behind one.
+  enqueue(ctx.db, docId, "metadata", `pick:${id()}`, ctx.configHash);
   return true;
 }
 /** Takes back what has not started. The running document is finished. */

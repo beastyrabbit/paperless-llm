@@ -102,7 +102,7 @@ function ProcessButton({ id, again }: { id: number; again: boolean }) {
     </form>
   );
 }
-function Row({ row, shell }: { row: HistoryRow; shell: Shell }) {
+function Row({ row, shell, open }: { row: HistoryRow; shell: Shell; open: boolean }) {
   const { doc, written } = row;
   const title = doc.title || `Nr. ${doc.id}`;
   const href = `${shell.externalUrl}/documents/${doc.id}/details`;
@@ -138,7 +138,7 @@ function Row({ row, shell }: { row: HistoryRow; shell: Shell }) {
     );
   return (
     <>
-      <details class="run">
+      <details class="run" open={open}>
         <summary class="run-grid">{cells}</summary>
         <div class="run-body">
           <Written changes={written} />
@@ -206,6 +206,12 @@ export function HistoryPage({ data, notice }: { data: HistoryData; notice?: stri
       title="Verlauf"
       active="verlauf"
       shell={shell}
+      // One document that is being worked on. Longer lists would jump while someone reads them.
+      refresh={
+        rows.length === 1 && ["laeuft", "text"].includes(rows[0]?.doc.standing ?? "")
+          ? { from: `/verlauf?${new URLSearchParams({ q: filter.query })}`, every: 5 }
+          : undefined
+      }
       notice={notice}
       lede="Wo jedes Dokument steht, was geschrieben wurde und woran es hängt."
       summary={
@@ -265,7 +271,7 @@ export function HistoryPage({ data, notice }: { data: HistoryData; notice?: stri
               <span>Ergebnis</span>
             </div>
             {rows.map((row) => (
-              <Row key={row.doc.id} row={row} shell={shell} />
+              <Row key={row.doc.id} row={row} shell={shell} open={rows.length === 1} />
             ))}
           </div>
         ) : (

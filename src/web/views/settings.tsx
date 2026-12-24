@@ -120,6 +120,20 @@ const rules = [
   ["Mistral kann gerade nicht lesen", "Dokument wartet, es gibt keine andere Texterkennung"],
   ["Ein Dienst antwortet nicht", "Dokument wartet und wird von selbst weiter versucht"],
 ];
+/** Starts one document by its number, whether it was processed before or not. */
+function OneDocument() {
+  return (
+    <form class="filters" method="post" action="/dokumente/bearbeiten">
+      <label class="filter">
+        <span class="label">Nummer oder Adresse des Dokuments in Paperless</span>
+        <input type="text" name="nummer" required autocomplete="off" />
+      </label>
+      <button class="btn btn-primary" type="submit">
+        Dieses Dokument bearbeiten
+      </button>
+    </form>
+  );
+}
 /** Try single documents first, then release the rest. */
 function OldDocuments({ shell, batch }: { shell: Shell; batch?: Batch }) {
   const open = shell.counts.offen;
@@ -158,7 +172,7 @@ function OldDocuments({ shell, batch }: { shell: Shell; batch?: Batch }) {
         einzelne aus und sieh dir im Verlauf an, was geschrieben wurde.
       </p>
       <form class="actions" method="post" action="/altbestand/starten">
-        <button class="btn btn-primary" type="submit" name="anzahl" value="1">
+        <button class="btn" type="submit" name="anzahl" value="1">
           Nächstes Dokument
         </button>
         {open > 10 && (
@@ -229,7 +243,10 @@ export function SettingsPage({
         title="Altbestand"
         note="Dokumente aus der Zeit vor diesem Dienst. Neue bearbeitet er von selbst."
       >
-        <OldDocuments shell={shell} batch={batch} />
+        <div class="part-body">
+          <OneDocument />
+          <OldDocuments shell={shell} batch={batch} />
+        </div>
       </Part>
       <Part
         id="services"

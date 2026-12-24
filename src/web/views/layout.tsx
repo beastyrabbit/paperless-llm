@@ -46,14 +46,14 @@ export function Layout({
   summary?: Child;
   shell: Shell;
   notice?: string;
-  /** Keeps the page current while it is open. */
-  refresh?: boolean;
+  /** Address and seconds: keeps the page current while it is open. */
+  refresh?: { from: string; every: number };
   children?: Child;
 }) {
   const live = refresh
     ? {
-        "hx-get": "/",
-        "hx-trigger": "every 30s",
+        "hx-get": refresh.from,
+        "hx-trigger": `every ${refresh.every}s`,
         "hx-select": "#main",
         "hx-swap": "outerHTML",
       }

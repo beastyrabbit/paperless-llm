@@ -112,7 +112,7 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
   const act = (path: string, action: Action) =>
     app.post(path, async (c) => {
       const [target, notice] = await serialize(() => action(c));
-      return c.redirect(`${target}?meldung=${notice}`, 303);
+      return c.redirect(`${target}${target.includes("?") ? "&" : "?"}meldung=${notice}`, 303);
     });
   const html = (c: HttpContext, page: unknown) => c.html(`<!doctype html>${page}`);
   const notice = (c: HttpContext) => c.req.query("meldung");
@@ -205,10 +205,24 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
     );
   });
 
-  act("/dokumente/:id/bearbeiten", async (c) => {
-    if (!processOne(ctx, positiveId.parse(c.req.param("id"))))
-      throw new ActionError(409, "Dieses Dokument ist schon in Arbeit oder nicht mehr da.");
-    return ["/verlauf", "dokument"];
+  const processDocument = (docId: number): [string, Notice] => {
+    if (!processOne(ctx, docId))
+      throw new ActionError(
+        409,
+        `Dokument ${docId} gibt es in Paperless nicht, oder es ist schon in Arbeit.`,
+      );
+    return [`/verlauf?q=${docId}`, "dokument"];
+  };
+  act("/dokumente/:id/bearbeiten", async (c) =>
+    processDocument(positiveId.parse(c.req.param("id"))),
+  );
+  act("/dokumente/bearbeiten", async (c) => {
+    const entry = z.string().parse((await c.req.formData()).get("nummer"));
+    // The address of a document in Paperless works as well.
+    const number = /^\s*(\d+)\s*$/.exec(entry) ?? /\/documents\/(\d+)/.exec(entry);
+    if (!number) throw new ActionError(400, "Gib die Nummer des Dokuments aus Paperless ein.");
+    await syncArchive(ctx, 0);
+    return processDocument(positiveId.parse(number[1]));
   });
   act("/verlauf/:id/erneut", async (c) => {
     const found = job(c);

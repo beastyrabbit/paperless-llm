@@ -199,7 +199,7 @@ export function OverviewPage({ data, notice }: { data: OverviewData; notice?: st
       active="uebersicht"
       shell={shell}
       notice={notice}
-      refresh
+      refresh={{ from: "/", every: 30 }}
       action={
         shell.counts.fehler > 0 && (
           <a class="btn btn-primary" id="fehler-ansehen" href="/verlauf?stand=fehler">
