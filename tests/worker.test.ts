@@ -1,519 +1,488 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { enqueue, getJob, getSource, saveSource, updateJob } from "../src/db/store.js";
-import { retryJob, Worker } from "../src/pipeline/worker.js";
-import { NetworkError } from "../src/util.js";
+import { type Change, enqueue, getJob, type Job, updateJob } from "../src/db/store.js";
+import { startBackfill } from "../src/pipeline/archive.js";
+import { NONE } from "../src/pipeline/decide.js";
+import { claim, recoverLeases, retryJob, Worker } from "../src/pipeline/worker.js";
+import type { DecisionQuestion } from "../src/providers/decisions.js";
 import { document, Fixture, respond } from "./helpers.js";
 
 let fixture: Fixture;
+let worker: Worker;
 afterEach(() => {
-  fixture?.close();
   vi.useRealTimers();
+  fixture?.close();
 });
-
-function setup() {
-  fixture = new Fixture((config) => {
-    config.ocr.enabled = false;
-    config.documentTypes.Invoice = {
-      selectFields: [],
-      openFields: [
-        { name: "total", kind: "monetary", required: true, semanticCheck: true },
-        { name: "invoice_date", kind: "date", required: true, semanticCheck: true },
-      ],
-    };
+function setup(values = {}) {
+  fixture = new Fixture();
+  worker = new Worker(fixture.ctx);
+  fixture.docs.set(1, document(1, { created: "2026-11-21", ...values }));
+  fixture.llm.document_fields = () => ({
+    title: "Rechnung Büromaterial",
+    '"total"': { value: "1.234,56 EUR", quote: "Total 1.234,56 EUR" },
+    '"invoice_number"': { value: "12345", quote: "Invoice 12345" },
   });
-  const job = enqueue(fixture.db, 1, "metadata", "bounded-metadata", fixture.ctx.configHash);
-  const worker = new Worker(fixture.ctx);
-  vi.spyOn(worker, "discover").mockResolvedValue();
-  return { worker, job };
+  return doc();
 }
+const doc = (id = 1) => fixture.docs.get(id) as ReturnType<typeof document>;
+const jobs = (stage = "metadata") =>
+  fixture.db.prepare("SELECT * FROM jobs WHERE stage=? ORDER BY rowid").all(stage) as Job[];
+const runNow = (job?: Job) => job && updateJob(fixture.db, job.id, { next_attempt_at: null });
+const reprocessed = () =>
+  fixture.calls
+    .filter(({ url }) => url.pathname === "/api/documents/reprocess/")
+    .map(({ body }) => (body as { documents: number[] }).documents[0]);
+const noType = (original: Fixture["decide"]) => (question: DecisionQuestion) =>
+  question.instructions.startsWith("What type") ? ([NONE] as [string]) : original(question);
+const written = () =>
+  Object.fromEntries(
+    (
+      fixture.db
+        .prepare(
+          "SELECT * FROM changes WHERE status='applied' AND check_results_json NOT LIKE '%found%'",
+        )
+        .all() as Change[]
+    ).map((row) => [row.field_name, JSON.parse(row.proposed_value_json ?? "null")]),
+  );
 
-describe("durable bounded metadata processing", () => {
-  it("stages a null L3 tag for review without failing the worker", async () => {
-    fixture = new Fixture((config) => {
-      config.ocr.enabled = false;
-      config.tags.curated = { finance: "Financial documents" };
+describe("one document", () => {
+  it("fills every field without a person and without the stronger model", async () => {
+    setup();
+    await worker.tick();
+    expect(doc()).toMatchObject({
+      title: "Rechnung Büromaterial",
+      document_type: 2,
+      correspondent: 1,
+      tags: [99],
     });
-    const original = fixture.jev;
-    fixture.jev = (state, question) =>
-      question.type === "noul" ? { type: "noul", noul: 0.5 } : original(state, question);
-    fixture.completions = [
-      JSON.stringify({
-        fields: [{ field: "tag:finance", value: null, evidenceQuote: null, confidence: 0.5 }],
-      }),
+    expect(doc().custom_fields).toEqual(
+      expect.arrayContaining([
+        { field: 101, value: "1234.56" },
+        { field: 103, value: "12345" },
+        { field: 104, value: true },
+        { field: 105, value: "option-a" },
+      ]),
+    );
+    expect(jobs()).toMatchObject([{ state: "done", last_error: null }]);
+    // One request to decide and one to double-check amounts.
+    expect(fixture.providerCalls("decision.test")).toHaveLength(2);
+    expect(fixture.asked("field_check")).toHaveLength(0);
+    expect(fixture.asked("document_type")).toHaveLength(0);
+    await worker.tick();
+    expect(jobs()).toHaveLength(1);
+  });
+  it("creates a missing type and sender by itself", async () => {
+    setup();
+    doc().content = `Neue Firma\n${doc().content}`;
+    fixture.decide = noType(fixture.decide);
+    fixture.llm.document_type = () => ({ decision: "new", id: null, name: "Lieferschein" });
+    fixture.sender = () => [
+      ["search_senders", { query: "Neue Firma" }],
+      ["answer", { decision: "new", id: null, name: "Neue Firma", quote: "Neue Firma" }],
     ];
-    const job = enqueue(fixture.db, 1, "metadata", "null-tag", fixture.ctx.configHash);
-    const worker = new Worker(fixture.ctx);
-    vi.spyOn(worker, "discover").mockResolvedValue();
     await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("done");
-    expect(fixture.docs.get(1)?.tags).toEqual([99, 11]);
-    expect(
-      fixture.db.prepare("SELECT * FROM changes WHERE field_name='tag:finance'").get(),
-    ).toMatchObject({ status: "staged", proposed_value_json: "null" });
+    const type = fixture.catalog.document_types.find(({ name }) => name === "Lieferschein");
+    const sender = fixture.catalog.correspondents.find(({ name }) => name === "Neue Firma");
+    expect(doc()).toMatchObject({ document_type: type?.id, correspondent: sender?.id });
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    // The new names are the context for reading the other fields.
+    const input = JSON.parse(fixture.asked("document_fields")[0]?.messages[1]?.content ?? "{}");
+    expect(input).toMatchObject({ document_type: "Lieferschein", sender: "Neue Firma" });
   });
-
-  it.each([
-    "queued",
-    "retry_wait",
-  ] as const)("supersedes stale %s jobs without failed tags and discovers the current configuration", async (state) => {
-    fixture = new Fixture((config) => {
-      config.ocr.enabled = false;
+  it("lets the stronger model decide about doubtful values and corrections", async () => {
+    setup({ custom_fields: [{ field: 103, value: "99999" }] });
+    fixture.llm.document_fields = () => ({
+      '"total"': { value: "1.234,56 EUR", quote: "steht nicht da" },
+      '"invoice_number"': { value: "12345", quote: "Invoice 12345" },
+      '"invoice_date"': { value: "2026-11-21", quote: "steht nicht da" },
     });
-    const old = enqueue(fixture.db, 1, "metadata", "old-config", "old-config");
-    updateJob(fixture.db, old.id, {
-      state,
-      next_attempt_at: state === "retry_wait" ? "2099-01-01T00:00:00.000Z" : null,
+    fixture.llm.field_check = () => ({
+      f0: { value: "1.234,56", quote: "Total 1.234,56 EUR" },
+      f1: { value: null, quote: null },
+      f2: { value: "12345", quote: "Invoice 12345" },
     });
-    const worker = new Worker(fixture.ctx);
     await worker.tick();
-    expect(getJob(fixture.db, old.id)).toMatchObject({
-      state: "failed",
-      last_error: "Superseded by newer configuration",
-      lease_owner: null,
-      lease_expires_at: null,
+    const [request] = fixture.asked("field_check");
+    expect(request?.model).toBe("fixture-check");
+    expect(JSON.parse(request?.messages[1]?.content ?? "{}").fields.f2).toMatchObject({
+      reading: "12345",
+      current_value: "99999",
     });
-    expect(
-      fixture.db.prepare("SELECT * FROM jobs WHERE config_hash=?").all(fixture.ctx.configHash),
-    ).toEqual([expect.objectContaining({ state: "done" })]);
-    expect(fixture.docs.get(1)).toMatchObject({ document_type: 2, correspondent: 1, tags: [99] });
-    expect(
-      fixture.calls
-        .filter((call) => call.url.pathname.endsWith("/bulk_edit/"))
-        .some((call) => JSON.stringify(call.body).includes('"add_tags":[12]')),
-    ).toBe(false);
+    expect(written()).toMatchObject({
+      "custom:total": "1234.56",
+      "custom:invoice_number": "12345",
+    });
+    expect(written()).not.toHaveProperty("custom:invoice_date");
   });
-  it("resumes a transient gate failure without repeating L2, L3 or completed checks", async () => {
-    const { worker, job } = setup();
-    fixture.completions = [
-      JSON.stringify({
-        fields: [
-          {
-            field: "custom:total",
-            value: "1.234,56 EUR",
-            evidenceQuote: "Total 1.234,56 EUR",
-            confidence: 0.99,
-          },
-          {
-            field: "custom:invoice_date",
-            value: "21.11.2026",
-            evidenceQuote: "Date 21.11.2026",
-            confidence: 0.99,
-          },
-        ],
-      }),
-    ];
-    let checks = 0;
-    fixture.fail = (url, init) => {
-      if (url.host === "jev.test" && String(init.body).includes('"type":"noul"')) {
-        checks++;
-        if (checks === 2) return respond({}, 503);
-      }
-    };
+  it("never writes what even the stronger model cannot show in the text", async () => {
+    setup();
+    fixture.llm.document_fields = () => ({ '"total"': { value: "7,00", quote: "nirgends" } });
+    fixture.llm.field_check = () => ({ f0: { value: "7,00", quote: "nirgends" } });
     await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("retry_wait");
-    const progress = JSON.parse(getJob(fixture.db, job.id)?.response_json ?? "{}");
-    expect(progress.checked).toHaveLength(1);
-    expect(progress.extracted).toHaveLength(2);
-    updateJob(fixture.db, job.id, { next_attempt_at: null });
-    await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("done");
-    expect(fixture.providerCalls("cloud.test")).toHaveLength(1);
-    expect(fixture.providerCalls("jev.test")).toHaveLength(5);
-    expect(checks).toBe(3);
-    expect(fixture.docs.get(1)?.custom_fields).toEqual([
-      { field: 101, value: "1234.56" },
-      { field: 102, value: "2026-11-21" },
-    ]);
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(written()).not.toHaveProperty("custom:total");
   });
-
-  it("does not automatically repeat an exhausted JSON repair cycle", async () => {
-    const { worker, job } = setup();
-    fixture.completions = ["invalid", "still invalid"];
+  it("leaves the type and the sender alone after a person has changed them", async () => {
+    setup();
     await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("failed");
+    doc().correspondent = 42;
+    doc().document_type = 43;
+    doc().tags = [10];
+    fixture.calls.length = 0;
     await worker.tick();
-    expect(fixture.providerCalls("cloud.test")).toHaveLength(2);
-    expect(fixture.providerCalls("jev.test")).toHaveLength(2);
+    expect(doc()).toMatchObject({ correspondent: 42, document_type: 43 });
+    expect(fixture.asked("sender")).toHaveLength(0);
   });
-
-  it("does not reuse extraction evidence after the source content changes", async () => {
-    const { worker, job } = setup();
-    fixture.fail = (url) => (url.host === "cloud.test" ? respond({}, 503) : undefined);
+  it("never brings back a value that was right and that a person removed", async () => {
+    setup({ correspondent: 1, document_type: 2 });
     await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("retry_wait");
-    const doc = fixture.docs.get(1);
-    if (doc) doc.content = "Human replaced source text";
-    updateJob(fixture.db, job.id, { next_attempt_at: null });
+    expect(written()).not.toHaveProperty("correspondent");
+    Object.assign(doc(), { correspondent: null, document_type: null, tags: [10] });
     await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("failed");
-    expect(fixture.providerCalls("cloud.test")).toHaveLength(1);
-    expect(fixture.providerCalls("jev.test")).toHaveLength(2);
+    expect(jobs().at(-1)?.state).toBe("done");
+    expect(doc()).toMatchObject({ correspondent: null, document_type: null });
+  });
+  it("keeps what a person sets while a run waits for Paperless", async () => {
+    setup();
+    fixture.fail = (_url, init) => (init.method === "PATCH" ? respond({}, 503) : undefined);
+    await worker.tick();
+    fixture.fail = undefined;
+    Object.assign(doc(), { correspondent: 42, document_type: 43 });
+    runNow(jobs()[0]);
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(doc()).toMatchObject({ correspondent: 42, document_type: 43 });
+  });
+  it("leaves choices alone that have been made, and those of a former type", async () => {
+    setup({ document_type: 3, custom_fields: [{ field: 104, value: false }] });
+    fixture.catalog.document_types.push({ id: 3, name: "Letter" });
+    fixture.ctx.config.fields.category = { documentTypes: ["Letter"], ignore: false };
+    fixture.llm.document_type = () => ({ decision: "existing", id: 2, name: null });
+    await worker.tick();
+    expect(doc().document_type).toBe(2);
+    expect(doc().custom_fields).toContainEqual({ field: 104, value: false });
+    expect(doc().custom_fields.some(({ field }) => field === 105)).toBe(false);
+  });
+  it("asks for choice fields of a type that the first request did not know", async () => {
+    setup();
+    fixture.ctx.config.fields.category = { documentTypes: ["Invoice"], ignore: false };
+    await worker.tick();
+    expect(doc().custom_fields).toContainEqual({ field: 105, value: "option-a" });
+    expect(fixture.providerCalls("decision.test")).toHaveLength(3);
+  });
+  it("stops at text that nobody can read", async () => {
+    setup();
+    fixture.decide = (question) => (question.type === "choice" ? [NONE] : 0.01);
+    await worker.tick();
+    expect(jobs()[0]).toMatchObject({ state: "failed", attempts: 1 });
+    expect(jobs()[0]?.last_error).toContain("not readable");
+    expect(doc().tags).toEqual([99, 12]);
+    expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
   });
 });
-
-describe("durable OCR worker recovery", () => {
-  it("defers an exhausted page budget until next UTC midnight without consuming attempts or mutating tags", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-11-21T23:59:00Z"));
-    fixture = new Fixture((config) => {
-      config.ocr.maxPagesPerDay = 2;
-    });
-    fixture.docs.set(1, document(1, { tags: [99] }));
-    const spent = enqueue(fixture.db, 99, "ocr", "already-spent", fixture.ctx.configHash);
-    updateJob(fixture.db, spent.id, {
-      state: "done",
-      usage_json: JSON.stringify({ reservedPages: 2, budgetDate: "2026-11-21" }),
-    });
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    const job = fixture.db.prepare("SELECT * FROM jobs WHERE doc_id=1").get() as { id: string };
-    expect(getJob(fixture.db, job.id)).toMatchObject({
-      state: "retry_wait",
-      attempts: 0,
-      next_attempt_at: "2026-11-22T00:00:00.000Z",
-      last_error: "Daily OCR page budget exhausted",
-      lease_owner: null,
-      lease_expires_at: null,
-    });
-    expect(fixture.docs.get(1)?.tags).toEqual([99]);
-    expect(fixture.calls.filter((call) => call.method !== "GET")).toHaveLength(0);
-    vi.setSystemTime(new Date("2026-11-22T00:00:00Z"));
-    await worker.tick();
-    expect(getJob(fixture.db, job.id)).toMatchObject({ state: "done", attempts: 1 });
-    expect(getSource(fixture.db, 1)?.ocr_status).toBe("done");
-    expect(fixture.providerCalls("api.mistral.ai")).toHaveLength(1);
-  });
-
-  it("retains upload intent across network retries and never uploads a duplicate derivative", async () => {
-    fixture = new Fixture((config) => {
-      config.ocr.versionMode = "derivative";
-    });
-    fixture.docs.set(1, document(1, { tags: [99] }));
-    const upload = vi
-      .spyOn(fixture.ctx.paperless, "uploadVersion")
-      .mockRejectedValue(new NetworkError("Paperless"));
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    const job = fixture.db.prepare("SELECT * FROM jobs WHERE doc_id=1").get() as { id: string };
-    expect(getJob(fixture.db, job.id)?.state).toBe("retry_wait");
-    expect(JSON.parse(getJob(fixture.db, job.id)?.usage_json ?? "{}")).toMatchObject({
-      uploadIntent: true,
-      reservedPages: 2,
-    });
-    updateJob(fixture.db, job.id, { next_attempt_at: null });
-    await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("retry_wait");
-    expect(upload).toHaveBeenCalledTimes(1);
-    expect(fixture.providerCalls("api.mistral.ai")).toHaveLength(1);
-    // Reconciliation finds the upload that completed after its response was lost.
-    fixture.docs.get(1)?.versions.unshift({
-      id: 10001,
-      is_root: false,
-      version_label: `mistral-ocr:v1:pending:${getSource(fixture.db, 1)?.source_sha256?.slice(0, 12)}`,
-    });
-    updateJob(fixture.db, job.id, { next_attempt_at: null });
-    await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("done");
-    expect(JSON.parse(getJob(fixture.db, job.id)?.usage_json ?? "{}")).not.toHaveProperty(
-      "uploadIntent",
-    );
-    expect(upload).toHaveBeenCalledTimes(1);
-  });
-
-  it("clears uploadIntent on explicit operator retry so a failed upload can be retried after reconciling", async () => {
-    fixture = new Fixture((config) => {
-      config.ocr.versionMode = "derivative";
-      config.polling.maxAttempts = 1;
-    });
-    fixture.docs.set(1, document(1, { tags: [99] }));
-    const upload = vi
-      .spyOn(fixture.ctx.paperless, "uploadVersion")
-      .mockRejectedValueOnce(new NetworkError("Paperless"));
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    const job = fixture.db.prepare("SELECT * FROM jobs WHERE doc_id=1").get() as { id: string };
-    expect(getJob(fixture.db, job.id)?.state).toBe("failed");
-    expect(JSON.parse(getJob(fixture.db, job.id)?.usage_json ?? "{}")).toMatchObject({
-      uploadIntent: true,
-      reservedPages: 2,
-    });
-    retryJob(fixture.ctx, job.id);
-    const afterRetry = getJob(fixture.db, job.id);
-    expect(afterRetry?.state).toBe("queued");
-    expect(JSON.parse(afterRetry?.usage_json ?? "{}")).not.toHaveProperty("uploadIntent");
-    expect(JSON.parse(afterRetry?.usage_json ?? "{}")).toMatchObject({ reservedPages: 2 });
-    upload.mockRestore();
-    await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("done");
-    expect(getSource(fixture.db, 1)?.ocr_status).toBe("done");
-    expect(fixture.providerCalls("api.mistral.ai")).toHaveLength(1);
-  });
-
+describe("outages and retries", () => {
   it.each([
-    "image/jpeg",
-    "image/png",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  ])("skips untagged %s originals after the cutoff", async (mime_type) => {
-    fixture = new Fixture();
-    fixture.docs.set(1, document(1, { mime_type, tags: [99] }));
-    const job = enqueue(fixture.db, 1, "ocr", "non-pdf", fixture.ctx.configHash);
-    await new Worker(fixture.ctx).tick();
-    expect(getSource(fixture.db, 1)?.ocr_status).toBe("skipped");
-    expect(getJob(fixture.db, job.id)?.state).toBe("done");
-    expect(fixture.docs.get(1)?.tags).toEqual([99]);
-    expect(fixture.providerCalls("api.mistral.ai")).toHaveLength(0);
-  });
-
-  it("skips non-PDF bytes even when the MIME type claims PDF", async () => {
-    fixture = new Fixture();
-    fixture.docs.set(1, document(1, { mime_type: "application/pdf", tags: [99] }));
-    vi.spyOn(fixture.ctx.paperless, "downloadVersionPdf").mockResolvedValue(
-      Buffer.from("PNG bytes"),
-    );
-    await new Worker(fixture.ctx).tick();
-    expect(getSource(fixture.db, 1)?.ocr_status).toBe("skipped");
-    expect(fixture.db.prepare("SELECT state FROM jobs WHERE doc_id=1").get()).toEqual({
-      state: "done",
-    });
-    expect(fixture.docs.get(1)?.tags).toEqual([99]);
-  });
-
-  it("reconsiders a skipped original when a new version arrives", async () => {
-    fixture = new Fixture();
-    fixture.docs.set(1, document(1, { tags: [99] }));
-    vi.spyOn(fixture.ctx.paperless, "downloadVersionPdf").mockResolvedValueOnce(
-      Buffer.from("PNG bytes"),
-    );
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    await worker.tick();
-    expect(getSource(fixture.db, 1)?.ocr_status).toBe("skipped");
-    expect(fixture.providerCalls("api.mistral.ai")).toHaveLength(0);
-    fixture.docs.get(1)?.versions.unshift({ id: 2, is_root: false, version_label: null });
-    await worker.tick();
-    expect(getSource(fixture.db, 1)?.ocr_status).toBe("done");
-    expect(fixture.providerCalls("api.mistral.ai")).toHaveLength(1);
-  });
-
-  it("retries a rate-limited OCR request without marking it uncertain", async () => {
-    fixture = new Fixture();
-    fixture.docs.set(1, document(1, { tags: [99] }));
-    fixture.fail = (url) => (url.host === "api.mistral.ai" ? respond({}, 429) : undefined);
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    const job = fixture.db.prepare("SELECT * FROM jobs WHERE doc_id=1").get() as { id: string };
-    expect(getJob(fixture.db, job.id)).toMatchObject({ state: "retry_wait", usage_json: null });
-    expect(getSource(fixture.db, 1)?.ocr_status).toBe("discovered");
-    fixture.fail = undefined;
-    updateJob(fixture.db, job.id, { next_attempt_at: null });
-    await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("done");
-    expect(fixture.docs.get(1)?.tags).toEqual([99]);
-  });
-
-  it("fails immediately when a single document exceeds maxPagesPerDay instead of bouncing daily", async () => {
-    fixture = new Fixture((config) => {
-      config.ocr.maxPagesPerDay = 5;
-    });
-    fixture.docs.set(1, document(1, { page_count: 10, tags: [99] }));
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    const job = fixture.db.prepare("SELECT * FROM jobs WHERE doc_id=1").get() as {
-      id: string;
-      state: string;
-    };
-    expect(job.state).toBe("failed");
-    expect(fixture.providerCalls("api.mistral.ai")).toHaveLength(0);
-  });
-
-  it("rejects stale saved metadata candidates when OCR content changed before retry", async () => {
+    ["cloud.test", 503],
+    ["cloud.test", 401],
+    ["decision.test", 402],
+    ["paperless.test", 502],
+  ])("waits as long as %s answers %i and pays for no step twice", async (host, status) => {
     setup();
-    fixture.fail = (url, init) =>
-      init.method === "PATCH" && url.pathname === "/api/documents/1/"
+    const job = enqueue(fixture.db, 1, "metadata", "job", fixture.ctx.configHash);
+    vi.spyOn(worker, "discover").mockResolvedValue();
+    fixture.fail = (url) => (url.host === host ? respond({}, status) : undefined);
+    for (let attempt = 1; attempt <= 12; attempt++) {
+      await worker.tick();
+      expect(getJob(fixture.db, job.id)).toMatchObject({ state: "retry_wait", attempts: attempt });
+      runNow(job);
+    }
+    expect(doc().tags).not.toContain(12);
+    const before = fixture.providerCalls("decision.test").length;
+    fixture.fail = undefined;
+    await worker.tick();
+    expect(getJob(fixture.db, job.id)?.state).toBe("done");
+    if (host === "cloud.test")
+      expect(fixture.providerCalls("decision.test").length - before).toBe(1);
+  });
+  it("creates nothing twice when writing fails afterwards", async () => {
+    setup();
+    fixture.decide = noType(fixture.decide);
+    fixture.llm.document_type = () => ({ decision: "new", id: null, name: "Lieferschein" });
+    fixture.fail = (_url, init) => (init.method === "PATCH" ? respond({}, 503) : undefined);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await worker.tick();
+      runNow(jobs()[0]);
+    }
+    fixture.fail = undefined;
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(
+      fixture.catalog.document_types.filter(({ name }) => name === "Lieferschein"),
+    ).toHaveLength(1);
+    expect(fixture.asked("document_type")).toHaveLength(1);
+  });
+  it("searches a sender once while the stronger model is down", async () => {
+    setup();
+    fixture.sender = () => [
+      ["search_senders", { query: "x" }],
+      ["answer", { decision: "unclear", id: null, name: null, quote: null }],
+    ];
+    fixture.fail = (url) =>
+      url.host === "cloud.test" &&
+      (fixture.calls.at(-1)?.body as { model: string }).model === "fixture-check"
         ? respond({}, 503)
         : undefined;
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    const job = fixture.db.prepare("SELECT * FROM jobs WHERE stage='metadata'").get() as {
-      id: string;
-      state: string;
-    };
-    expect(job.state).toBe("retry_wait");
-    fixture.fail = undefined;
-    const doc = fixture.docs.get(1);
-    if (doc) doc.content = "Completely different OCR content after re-scan";
-    updateJob(fixture.db, job.id, { next_attempt_at: null });
-    await worker.tick();
-    expect(getJob(fixture.db, job.id)?.state).toBe("failed");
-    expect(fixture.docs.get(1)?.correspondent).toBeNull();
-  });
-
-  it("restores ai:requested and resumes metadata after an OCR failure is retried and succeeds", async () => {
-    fixture = new Fixture((config) => {
-      config.polling.maxAttempts = 1;
-      config.ocr.maxPagesPerDay = 5;
-    });
-    fixture.docs.set(1, document(1, { page_count: 10, tags: [10, 99] }));
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    const ocrJob = fixture.db.prepare("SELECT * FROM jobs WHERE stage='ocr'").get() as {
-      id: string;
-      state: string;
-    };
-    expect(ocrJob.state).toBe("failed");
-    expect(fixture.docs.get(1)?.tags).toEqual([99, 12]);
-    // Operator adjusts page count / fixes cause and retries the failed OCR job.
-    const doc = fixture.docs.get(1);
-    if (doc) doc.page_count = 2;
-    retryJob(fixture.ctx, ocrJob.id);
-    await worker.tick();
-    expect(getJob(fixture.db, ocrJob.id)?.state).toBe("done");
-    expect(fixture.docs.get(1)?.tags).toContain(10);
-    expect(fixture.docs.get(1)?.tags).not.toContain(12);
-    // Next tick discovers ai:requested and runs metadata processing.
-    await worker.tick();
-    const metaJob = fixture.db.prepare("SELECT * FROM jobs WHERE stage='metadata'").get() as {
-      id: string;
-      state: string;
-    };
-    expect(metaJob?.state).toBe("done");
-    expect(fixture.docs.get(1)?.correspondent).toBe(1);
-  });
-
-  it("reconciles pending OCR tag restoration even after a crash between runOcr and tag restore or a retried non-PDF skip", async () => {
-    fixture = new Fixture((config) => {
-      config.polling.maxAttempts = 1;
-      config.ocr.maxPagesPerDay = 5;
-    });
-    fixture.docs.set(1, document(1, { page_count: 10, tags: [10, 99] }));
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    const ocrJob = fixture.db.prepare("SELECT * FROM jobs WHERE stage='ocr'").get() as {
-      id: string;
-    };
-    expect(fixture.docs.get(1)?.tags).toEqual([99, 12]);
-    // Simulate a crash right after runOcr marked the job done (before tag restoration)
-    // OR discovery marking a retried non-PDF job done.
-    const doc = fixture.docs.get(1);
-    if (doc) doc.mime_type = "image/png";
-    retryJob(fixture.ctx, ocrJob.id);
-    await worker.tick();
-    expect(getJob(fixture.db, ocrJob.id)?.state).toBe("done");
-    expect(fixture.docs.get(1)?.tags).not.toContain(12);
-    const metaJob = fixture.db.prepare("SELECT * FROM jobs WHERE stage='metadata'").get() as {
-      id: string;
-      state: string;
-    };
-    expect(metaJob?.state).toBe("done");
-    expect(fixture.docs.get(1)?.correspondent).toBe(1);
-  });
-
-  it("isolates OCR tag restoration failures and retires confirmed deleted documents without blocking other jobs", async () => {
-    fixture = new Fixture();
-    fixture.docs.set(1, document(1, { tags: [12, 99] }));
-    fixture.docs.set(2, document(2, { tags: [10, 99], content: "Stadtwerke invoice 120.00 EUR" }));
-    // Seed a done OCR job for doc 1 with a pending restoration flag and another for deleted doc 999.
-    const pendingJob = enqueue(fixture.db, 1, "ocr", "ocr:restore-retry", fixture.ctx.configHash);
-    updateJob(fixture.db, pendingJob.id, {
-      state: "done",
-      usage_json: JSON.stringify({ restoreRequestedTag: true, reservedPages: 1 }),
-    });
-    const deletedJob = enqueue(
-      fixture.db,
-      999,
-      "ocr",
-      "ocr:restore-deleted",
-      fixture.ctx.configHash,
-    );
-    updateJob(fixture.db, deletedJob.id, {
-      state: "done",
-      usage_json: JSON.stringify({ restoreRequestedTag: true }),
-    });
-    // Mark doc 1 and doc 2 OCR done so discovery doesn't enqueue OCR and queues doc 2's metadata.
-    saveSource(fixture.db, {
-      doc_id: 1,
-      ocr_status: "done",
-      ocr_text: "done",
-    });
-    saveSource(fixture.db, {
-      doc_id: 2,
-      ocr_status: "done",
-      ocr_text: "Stadtwerke invoice 120.00 EUR",
-    });
-
-    // Fail bulk_edit for existing doc 1 with 404 (not proof of document deletion) and for missing doc 999 with 400.
-    fixture.fail = (url, init) => {
-      if (url.pathname === "/api/documents/bulk_edit/" && init.method === "POST") {
-        const body = JSON.parse(String(init.body ?? "{}")) as { documents?: number[] };
-        if (body.documents?.includes(1)) return respond({}, 404);
-        if (body.documents?.includes(999)) return respond({}, 400);
-      }
-      return undefined;
-    };
-
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-
-    // Deleted doc 999 had its stale restoration flag retired.
-    expect(getJob(fixture.db, deletedJob.id)?.usage_json).toBeNull();
-    // Transiently failed doc 1 kept its flag for retry, without blocking doc 2.
-    expect(JSON.parse(getJob(fixture.db, pendingJob.id)?.usage_json ?? "{}")).toEqual({
-      restoreRequestedTag: true,
-      reservedPages: 1,
-    });
-    const doc2Meta = fixture.db
-      .prepare("SELECT * FROM jobs WHERE doc_id=2 AND stage='metadata'")
-      .get() as { state: string } | undefined;
-    expect(doc2Meta?.state).toBe("done");
-    expect(fixture.docs.get(2)?.correspondent).toBe(1);
-
-    // Next tick after transient error clears restores doc 1's tag, runs its metadata job, and preserves reservedPages.
-    fixture.fail = undefined;
-    await worker.tick();
-    expect(fixture.docs.get(1)?.tags).not.toContain(12);
-    const doc1Meta = fixture.db
-      .prepare("SELECT * FROM jobs WHERE doc_id=1 AND stage='metadata'")
-      .get() as { state: string } | undefined;
-    expect(doc1Meta?.state).toBe("done");
-    expect(fixture.docs.get(1)?.correspondent).toBe(1);
-    expect(JSON.parse(getJob(fixture.db, pendingJob.id)?.usage_json ?? "{}")).toEqual({
-      reservedPages: 1,
-    });
-  });
-
-  it("preserves a human-added ai:requested tag when restoring tags after an untagged OCR failure", async () => {
-    fixture = new Fixture((config) => {
-      config.polling.maxAttempts = 1;
-      config.ocr.maxPagesPerDay = 5;
-    });
-    // Document starts without ai:requested (auto-discovered for OCR only).
-    fixture.docs.set(1, document(1, { page_count: 10, tags: [99] }));
-    const worker = new Worker(fixture.ctx);
-    await worker.tick();
-    const ocrJob = fixture.db.prepare("SELECT * FROM jobs WHERE stage='ocr'").get() as {
-      id: string;
-      state: string;
-    };
-    expect(ocrJob.state).toBe("failed");
-    expect(fixture.docs.get(1)?.tags).toEqual([99, 12]);
-    // Human adds ai:requested while OCR is failed, then fixes page count and retries OCR.
-    const doc = fixture.docs.get(1);
-    if (doc) {
-      doc.tags.push(10);
-      doc.page_count = 2;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await worker.tick();
+      runNow(jobs()[0]);
     }
-    retryJob(fixture.ctx, ocrJob.id);
+    expect(fixture.asked("sender").filter(({ model }) => model === "fixture")).toHaveLength(2);
+  });
+  it("waits an hour at most between attempts", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
+    setup();
+    const job = enqueue(fixture.db, 1, "metadata", "job", fixture.ctx.configHash);
+    updateJob(fixture.db, job.id, { attempts: 40 });
+    fixture.fail = (url) => (url.host === "decision.test" ? respond({}, 503) : undefined);
     await worker.tick();
-    expect(getJob(fixture.db, ocrJob.id)?.state).toBe("done");
-    expect(fixture.docs.get(1)?.tags).toContain(10);
-    expect(fixture.docs.get(1)?.tags).not.toContain(12);
-    // Next tick discovers the preserved ai:requested tag and runs metadata.
+    expect(getJob(fixture.db, job.id)?.next_attempt_at).toBe("2026-12-01T01:00:00.000Z");
+  });
+  it("gives up on useless answers after three attempts and lets a person retry", async () => {
+    setup();
+    fixture.llm.document_fields = () => "not json";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await worker.tick();
+      if (attempt < 2) runNow(jobs()[0]);
+    }
+    const [job] = jobs();
+    expect(job).toMatchObject({ state: "failed", failures: 3 });
+    expect(doc().tags).toEqual([99, 12]);
+    // One answer and one repair for each attempt.
+    expect(fixture.asked("document_fields")).toHaveLength(6);
+    fixture.llm.document_fields = () => ({ title: "Neu" });
+    retryJob(fixture.ctx, job?.id ?? "");
+    expect(() => retryJob(fixture.ctx, job?.id ?? "")).toThrow("not retryable");
     await worker.tick();
-    const metaJob = fixture.db.prepare("SELECT * FROM jobs WHERE stage='metadata'").get() as {
-      id: string;
-      state: string;
-    };
-    expect(metaJob?.state).toBe("done");
-    expect(fixture.docs.get(1)?.correspondent).toBe(1);
+    expect(doc()).toMatchObject({ title: "Neu", tags: [99] });
+  });
+  it("does not count outages as useless answers", async () => {
+    setup();
+    fixture.fail = (url) => (url.host === "cloud.test" ? respond({}, 503) : undefined);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await worker.tick();
+      runNow(jobs()[0]);
+    }
+    fixture.fail = undefined;
+    fixture.llm.document_fields = () => "not json";
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "retry_wait", attempts: 5, failures: 1 }]);
+  });
+  it("takes a leftover request tag for no new request and removes it later", async () => {
+    setup();
+    fixture.llm.document_fields = () => "not json";
+    fixture.fail = (url) => (url.pathname.endsWith("/bulk_edit/") ? respond({}, 403) : undefined);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await worker.tick();
+      if (jobs()[0]?.state === "retry_wait") runNow(jobs()[0]);
+    }
+    expect(jobs()).toMatchObject([{ state: "failed", tag_left: 1 }]);
+    expect(fixture.asked("document_fields")).toHaveLength(6);
+    fixture.fail = undefined;
+    await worker.tick();
+    expect(doc().tags).toEqual([99, 12]);
+    expect(jobs()).toMatchObject([{ state: "failed", tag_left: 0 }]);
+    // Now the tag means a new request again.
+    doc().tags = [99, 10];
+    await worker.tick();
+    expect(jobs()).toHaveLength(2);
+  });
+  it.each(["text", "configuration"])("starts over when the %s changed", async (what) => {
+    setup();
+    fixture.fail = (url) => (url.host === "cloud.test" ? respond({}, 503) : undefined);
+    await worker.tick();
+    expect(fixture.providerCalls("decision.test")).toHaveLength(1);
+    fixture.fail = undefined;
+    if (what === "text") doc().content += "\nEnde";
+    else worker = new Worker({ ...fixture.ctx, configHash: "changed" });
+    runNow(jobs()[0]);
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(3);
+  });
+  it("returns only expired running jobs to the queue", () => {
+    setup();
+    const expired = enqueue(fixture.db, 1, "metadata", "expired", fixture.ctx.configHash);
+    const active = enqueue(fixture.db, 2, "metadata", "active", fixture.ctx.configHash);
+    updateJob(fixture.db, expired.id, { state: "running", lease_expires_at: "2020-01-01" });
+    updateJob(fixture.db, active.id, { state: "running", lease_expires_at: "2999-01-01" });
+    recoverLeases(fixture.ctx);
+    expect(getJob(fixture.db, expired.id)?.state).toBe("retry_wait");
+    expect(getJob(fixture.db, active.id)?.state).toBe("running");
+  });
+});
+describe("new documents", () => {
+  it("are processed without a tag, old ones are not", async () => {
+    setup({ tags: [99] });
+    fixture.docs.set(2, document(2, { tags: [99], added: "2025-05-01T10:00:00+02:00" }));
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ doc_id: 1, state: "done" }]);
+    // Once only, whatever happens to the list later.
+    fixture.db.prepare("DELETE FROM service_state WHERE key='archive_synced'").run();
+    await worker.tick();
+    expect(jobs()).toHaveLength(1);
+  });
+});
+describe("old documents", () => {
+  const old = (id: number, values = {}) =>
+    document(id, { tags: [99], added: "2025-05-01T10:00:00Z", content: "Alter Text", ...values });
+  /** What the plugin does when Paperless reprocesses a document. */
+  const read = (id: number) => {
+    expect(doc(id).content).toBe("[OCR pending: not read yet]");
+    doc(id).content = document().content;
+  };
+  it("are read by Mistral again before anything else", async () => {
+    setup();
+    fixture.docs.clear();
+    fixture.docs.set(1, old(1));
+    await worker.tick();
+    expect(jobs()).toEqual([]);
+    expect(startBackfill(fixture.ctx, 1)).toBe(1);
+    await worker.tick();
+    expect(fixture.providerCalls("decision.test")).toHaveLength(0);
+    await worker.tick();
+    expect(reprocessed()).toEqual([1]);
+    read(1);
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(doc()).toMatchObject({ document_type: 2, correspondent: 1 });
+    expect(fixture.db.prepare("SELECT * FROM service_state WHERE key LIKE 'text:%'").all()).toEqual(
+      [],
+    );
+    // A second run uses the text from Mistral.
+    doc().tags = [10];
+    await worker.tick();
+    expect(reprocessed()).toHaveLength(1);
+    expect(jobs()).toHaveLength(2);
+  });
+  it("get their text back if Mistral finds none, and are never filled from it", async () => {
+    setup();
+    fixture.docs.set(1, old(1));
+    await worker.tick();
+    startBackfill(fixture.ctx, 1);
+    await worker.tick();
+    doc().content = "[OCR blank]";
+    await worker.tick();
+    expect(doc().content).toBe("Alter Text");
+    expect(jobs().at(-1)).toMatchObject({ state: "done" });
+    // Asking again means that Mistral reads it again.
+    doc().tags = [10];
+    await worker.tick();
+    expect(doc().content).toBe("[OCR pending: not read yet]");
+    await worker.tick();
+    expect(reprocessed().length).toBeGreaterThan(0);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(0);
+  });
+  it("keep their text if Mistral does not read this kind of file", async () => {
+    setup();
+    fixture.docs.set(1, old(1, { mime_type: "message/rfc822", content: document().content }));
+    await worker.tick();
+    startBackfill(fixture.ctx, 1);
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(reprocessed()).toEqual([]);
+  });
+  it("wait for Mistral in small groups, and new documents go first", async () => {
+    setup();
+    for (let id = 1; id <= 15; id++) fixture.docs.set(id, old(id));
+    await worker.tick();
+    startBackfill(fixture.ctx, 100);
+    await worker.tick();
+    expect(jobs("ocr")).toHaveLength(10);
+    expect(
+      [...fixture.docs.values()].filter(({ content }) => content === "Alter Text"),
+    ).toHaveLength(5);
+    enqueue(fixture.db, 99, "metadata", "new:99", "h");
+    expect(claim(fixture.ctx, "me")?.doc_id).toBe(99);
+    expect(claim(fixture.ctx, "me")).toBeUndefined();
+  });
+});
+describe("documents without text", () => {
+  const pending = "[OCR pending: Mistral could not be reached]";
+  it("asks for OCR once an hour until the text is there, then fills the fields", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
+    setup({ content: pending });
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "retry_wait" }]);
+    expect(jobs("ocr")).toMatchObject([
+      { state: "retry_wait", last_error: "Mistral could not be reached" },
+    ]);
+    expect(reprocessed()).toEqual([]);
+    for (let hour = 1; hour <= 30; hour++) {
+      vi.setSystemTime(new Date(Date.UTC(2026, 11, 1, hour, 0, 1)));
+      await worker.tick();
+      await worker.tick();
+      expect(reprocessed()).toHaveLength(hour);
+    }
+    expect(jobs("ocr")).toMatchObject([{ state: "running", attempts: 30 }]);
+    doc().content = document().content;
+    await worker.tick();
+    expect(jobs("ocr")).toMatchObject([{ state: "done", last_error: null }]);
+    expect(doc()).toMatchObject({ document_type: 2, tags: [99] });
+  });
+  it("finishes a document without any text by itself", async () => {
+    setup({ content: "[OCR blank]" });
+    await worker.tick();
+    await worker.tick();
+    expect(jobs().every(({ state }) => state === "done")).toBe(true);
+    expect(jobs("ocr")).toMatchObject([{ state: "done", last_error: "no text" }]);
+    expect(doc().tags).toEqual([99]);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(0);
+  });
+  it("fails a file Mistral cannot read at once, and reads it again on request", async () => {
+    setup({ content: "[OCR blocked: Mistral answered HTTP 422]" });
+    await worker.tick();
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "failed", last_error: "Mistral answered HTTP 422" }]);
+    expect(jobs("ocr")).toMatchObject([{ state: "done" }]);
+    expect(doc().tags).toEqual([99, 12]);
+    expect(reprocessed()).toEqual([]);
+    retryJob(fixture.ctx, jobs()[0]?.id ?? "");
+    await worker.tick();
+    await worker.tick();
+    expect(reprocessed()).toEqual([1]);
+    expect(jobs()).toMatchObject([{ state: "retry_wait" }]);
+  });
+  it("finishes an empty file Mistral does not read, instead of waiting for it", async () => {
+    setup({ content: "", mime_type: "message/rfc822" });
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done", last_error: "no text" }]);
+    expect(reprocessed()).toEqual([]);
+  });
+  it("does not let one document without text stop the others", async () => {
+    setup({ content: "[OCR blank]" });
+    fixture.docs.set(2, document(2));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fixture.fail = (url, init) =>
+      url.pathname.endsWith("/bulk_edit/") && String(init.body).includes("[1]")
+        ? respond({}, 403)
+        : undefined;
+    await worker.tick();
+    expect(fixture.docs.get(2)?.document_type).toBe(2);
+  });
+  it("keeps the queue going when Paperless refuses one document", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
+    setup();
+    for (const id of [2, 3]) fixture.docs.set(id, document(id, { content: pending, tags: [99] }));
+    await worker.tick();
+    vi.setSystemTime(new Date("2026-12-01T02:00:00Z"));
+    fixture.fail = (url, init) =>
+      url.pathname.endsWith("/reprocess/") && String(init.body).includes("[2]")
+        ? respond({}, 400)
+        : undefined;
+    fixture.docs.set(4, document(4));
+    await worker.tick();
+    expect(reprocessed()).toEqual([2, 3]);
+    expect(jobs("ocr").map(({ state }) => state)).toEqual(["retry_wait", "running"]);
+    expect(fixture.docs.get(4)?.document_type).toBe(2);
   });
 });

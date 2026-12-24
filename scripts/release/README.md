@@ -8,7 +8,7 @@ fail immediately.
 The container receives APP_VERSION and the full APP_REVISION. Both /version and
 /api/version return the same build identity with Cache-Control: no-store.
 The existing smoke poller requires both endpoints to match, then checks the
-standalone /privacy HTML page. It never starts processing or inference.
+/verlauf HTML page. It never starts processing or inference.
 
 The single-image repository is ghcr.io/beastyrabbit/paperless-llm. Update the
 homelab deployment from its former separate frontend/backend containers before

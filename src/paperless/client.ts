@@ -1,17 +1,8 @@
 import { z } from "zod";
 import type { Config } from "../config/index.js";
 import type { EntityKind } from "../db/store.js";
-import { endpoint, equal, fetchJson, HttpError } from "../util.js";
+import { endpoint, fetchJson, HttpError } from "../util.js";
 
-export const versionSchema = z
-  .object({
-    id: z.number().int(),
-    version_label: z.string().nullable().default(null),
-    is_root: z.boolean().default(false),
-    checksum: z.string().nullable().optional(),
-    added: z.string().optional(),
-  })
-  .passthrough();
 export const customValueSchema = z.object({ field: z.number().int(), value: z.unknown() });
 export const documentSchema = z
   .object({
@@ -23,11 +14,12 @@ export const documentSchema = z
     created: z.string().nullable().optional(),
     correspondent: z.number().int().nullable().default(null),
     document_type: z.number().int().nullable().default(null),
+    storage_path: z.number().int().nullable().default(null),
     tags: z.array(z.number().int()).default([]),
     custom_fields: z.array(customValueSchema).default([]),
     page_count: z.number().int().positive().nullable().optional(),
-    mime_type: z.string().optional(),
-    versions: z.array(versionSchema).default([]),
+    original_file_name: z.string().nullable().optional(),
+    mime_type: z.string().nullable().optional(),
   })
   .passthrough();
 export const entitySchema = z
@@ -36,6 +28,9 @@ export const entitySchema = z
     name: z.string(),
     matching_algorithm: z.number().optional(),
     match: z.string().optional(),
+    path: z.string().optional(),
+    is_inbox_tag: z.boolean().optional(),
+    document_count: z.number().int().optional(),
     data_type: z.string().optional(),
     extra_data: z
       .object({
@@ -54,18 +49,19 @@ export const entitySchema = z
   })
   .passthrough();
 export type PaperlessDocument = z.infer<typeof documentSchema>;
-export type Version = z.infer<typeof versionSchema>;
 export type Entity = z.infer<typeof entitySchema>;
 export interface Catalog {
   correspondents: Entity[];
   tags: Entity[];
   document_types: Entity[];
+  storage_paths: Entity[];
   custom_fields: Entity[];
 }
 export type DocumentPatch = {
   title?: string;
   correspondent?: number | null;
   document_type?: number | null;
+  storage_path?: number | null;
   created?: string;
   custom_fields?: z.infer<typeof customValueSchema>[];
 };
@@ -86,6 +82,7 @@ const pageSchema = <T extends z.ZodType>(schema: T) =>
 
 export class PaperlessClient {
   private readonly api: string;
+  private writes: Promise<unknown> = Promise.resolve();
   constructor(
     readonly config: Config["paperless"],
     private readonly token: string,
@@ -111,14 +108,9 @@ export class PaperlessClient {
         method,
         headers: {
           Authorization: `Token ${this.token}`,
-          ...(body instanceof FormData
-            ? {}
-            : body === undefined
-              ? {}
-              : { "Content-Type": "application/json" }),
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
         },
-        body:
-          body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
+        body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(this.config.requestTimeoutMs),
       },
       "Paperless",
@@ -141,58 +133,55 @@ export class PaperlessClient {
       // Never follow an untrusted pagination URL with the API token.
     }
   }
+  /**
+   * Custom fields are written as a whole list, so a read and the write based on it must not
+   * interleave with another one. The worker, the link job and the web server share this client.
+   */
+  exclusive<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.writes.then(action);
+    this.writes = result.catch(() => {});
+    return result;
+  }
   listDocuments(query: Record<string, string | number> = {}) {
     return this.all("/documents/", documentSchema, query);
   }
-  async getDocument(id: number, version?: number) {
-    return documentSchema.parse(
-      await this.call(`/documents/${id}/`, "GET", undefined, version ? { version } : undefined),
-    );
-  }
-  async getVersions(id: number) {
-    return (await this.getDocument(id)).versions;
-  }
-  async downloadVersionPdf(id: number, version: number): Promise<Uint8Array> {
-    const url = new URL(endpoint(this.api, `/documents/${id}/download/`));
-    url.searchParams.set("version", String(version));
-    url.searchParams.set("original", "true");
-    const response = await this.request(url, {
-      headers: { Authorization: `Token ${this.token}` },
-      redirect: "error",
-      signal: AbortSignal.timeout(this.config.requestTimeoutMs),
+  /** Every document with just enough to list it. */
+  listOverview() {
+    return this.listDocuments({
+      page_size: 1000,
+      fields: "id,title,added,correspondent,document_type",
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new HttpError(response.status, "Paperless");
+  }
+  /** The beginning of the text is enough to see whether there is any. */
+  async listByIds(ids: number[]) {
+    const documents: PaperlessDocument[] = [];
+    for (let start = 0; start < ids.length; start += 100)
+      documents.push(
+        ...(await this.listDocuments({
+          id__in: ids.slice(start, start + 100).join(","),
+          truncate_content: "true",
+        })),
+      );
+    return documents;
+  }
+  /** Queues another OCR attempt. The answer does not say whether the attempt succeeds. */
+  async reprocess(id: number) {
+    await this.call("/documents/reprocess/", "POST", { documents: [id], remote_ocr: true });
+  }
+  async setText(id: number, content: string) {
+    await this.call(`/documents/${id}/`, "PATCH", { content });
+  }
+  async getDocument(id: number) {
+    return documentSchema.parse(await this.call(`/documents/${id}/`));
+  }
+  /** Undefined for a document that does not exist any more. */
+  async findDocument(id: number) {
+    try {
+      return await this.getDocument(id);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) return;
+      throw error;
     }
-    return new Uint8Array(await response.arrayBuffer());
-  }
-  async patchContent(id: number, version: number, content: string) {
-    return documentSchema.parse(
-      await this.call(`/documents/${id}/`, "PATCH", { content }, { version }),
-    );
-  }
-  async labelVersion(id: number, version: number, label: string) {
-    if (label.length > 64) throw new Error("Version label exceeds 64 characters");
-    return versionSchema.parse(
-      await this.call(`/documents/${id}/versions/${version}/`, "PATCH", {
-        version_label: label,
-      }),
-    );
-  }
-  async uploadVersion(id: number, pdf: Uint8Array, label: string) {
-    if (label.length > 64) throw new Error("Version label exceeds 64 characters");
-    const body = new FormData();
-    body.set(
-      "document",
-      new Blob([new Uint8Array(pdf)], { type: "application/pdf" }),
-      `document-${id}-ocr.pdf`,
-    );
-    body.set("version_label", label);
-    const value = await this.call(`/documents/${id}/update_version/`, "POST", body);
-    return typeof value === "string"
-      ? value
-      : z.object({ task_id: z.string() }).parse(value).task_id;
   }
   async pollTask(taskId: string, timeoutMs = 120_000) {
     const taskSchema = z
@@ -238,83 +227,32 @@ export class PaperlessClient {
     if ("tags" in patch || "content" in patch) throw new Error("Unsupported scalar metadata patch");
     return documentSchema.parse(await this.call(`/documents/${docId}/`, "PATCH", patch));
   }
-  async patchCustomFields(
-    docId: number,
-    updates: { field: number; value: unknown; expected: unknown }[],
-  ) {
-    const doc = await this.getDocument(docId);
-    for (const update of updates) {
-      if (
-        !equal(
-          doc.custom_fields.find((field) => field.field === update.field)?.value ?? null,
-          update.expected,
-        )
-      ) {
-        throw new Error(`Custom field changed externally: ${update.field}`);
-      }
-    }
-    const fields = new Map(doc.custom_fields.map((entry) => [entry.field, entry.value]));
-    for (const update of updates) fields.set(update.field, update.value);
-    return this.patchDocument(docId, {
-      custom_fields: [...fields].map(([field, value]) => ({ field, value })),
-    });
-  }
   listEntities(kind: EntityKind) {
     return this.all(`/${entityPath(kind)}/`, entitySchema);
   }
   async catalog(): Promise<Catalog> {
-    const [correspondents, tags, document_types, custom_fields] = await Promise.all([
+    const [correspondents, tags, document_types, storage_paths, custom_fields] = await Promise.all([
       this.listEntities("correspondent"),
       this.listEntities("tag"),
       this.listEntities("document_type"),
+      this.all("/storage_paths/", entitySchema),
       this.all("/custom_fields/", entitySchema),
     ]);
-    return { correspondents, tags, document_types, custom_fields };
+    return { correspondents, tags, document_types, storage_paths, custom_fields };
   }
   async createEntity(kind: EntityKind, name: string) {
     return entitySchema.parse(
       await this.call(`/${entityPath(kind)}/`, "POST", { name, matching_algorithm: 0 }),
     );
   }
-  async deleteEntity(kind: EntityKind, entityId: number) {
-    return this.call(`/${entityPath(kind)}/${entityId}/`, "DELETE");
-  }
-  async superuserStatus(): Promise<"superuser" | "non_superuser" | "unknown"> {
-    try {
-      const settings = z
-        .object({
-          user: z.object({ is_superuser: z.boolean().optional() }).passthrough().optional(),
-        })
-        .passthrough()
-        .parse(await this.call("/ui_settings/"));
-      if (settings.user?.is_superuser === true) return "superuser";
-      if (settings.user?.is_superuser === false) return "non_superuser";
-      return "unknown";
-    } catch {
-      return "unknown";
-    }
-  }
-  async references() {
-    const schema = z.record(z.string(), z.unknown());
-    const [workflows, saved_views, mail_rules, tags] = await Promise.all([
-      this.all("/workflows/", schema),
-      this.all("/saved_views/", schema),
-      this.all("/mail_rules/", schema),
-      this.listEntities("tag"),
-    ]);
-    return {
-      workflows,
-      saved_views,
-      mail_rules,
-      tag_children: tags
-        .filter((tag) => tag.parent != null)
-        .map((tag) => ({ id: tag.id, parent: tag.parent })),
-      inbox_tags: tags.filter((tag) => tag.is_inbox_tag === true).map((tag) => ({ id: tag.id })),
-    };
-  }
   async findCompetingNativeMatchers() {
     const catalog = await this.catalog();
-    return [...catalog.correspondents, ...catalog.tags, ...catalog.document_types].filter(
+    return [
+      ...catalog.correspondents,
+      ...catalog.tags,
+      ...catalog.document_types,
+      ...catalog.storage_paths,
+    ].filter(
       (entity) => entity.matching_algorithm !== undefined && entity.matching_algorithm !== 0,
     );
   }

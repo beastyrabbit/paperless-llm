@@ -1,12 +1,28 @@
 # Paperless Local LLM
 
-Document OCR and metadata processing for Paperless-ngx 3.5.1. One Node process
-serves the review UI, runs the polling worker, and journals work in SQLite.
+Metadata processing for Paperless-ngx 3.5.1. One Node process serves the web
+UI, runs the polling worker, and journals work in SQLite.
 
-Mistral OCR handles PDFs after an explicit date cutoff. TypeSafe Jev classifies
-closed-set metadata. An OpenAI-compatible cloud or local endpoint extracts only
-the applicable open fields. A bounded gate checks source quotes, types, catalog
-duplicates, and selected semantic claims before applying changes.
+It fills the title, date, correspondent, document type, storage path, tags and
+every custom field that exists in Paperless. Nobody has to confirm anything:
+
+1. **Text.** The Paperless parser plugin in [ocr-plugin](ocr-plugin/README.md)
+   reads every document with Mistral OCR. There is no other text recognition. A
+   document Mistral cannot read right now waits in a queue.
+2. **Choices.** Gemini Decision 2 picks the type, tags, storage path and all select
+   fields from what exists in Paperless.
+3. **Sender.** A small language model finds the sender with a fuzzy search tool, so
+   the number of senders does not matter.
+4. **Remaining fields.** The same model reads the title, date, numbers, amounts and
+   texts as structured output.
+5. **Second opinion.** A stronger model decides wherever the first answer is not enough:
+   before a type or sender is created or replaced, and about values that are doubtful
+   or differ from Paperless. What it cannot show in the text is not written.
+
+What a person changes after the service has written a value always stays.
+An optional weekly job links documents that share a number.
+
+The plugin runs inside Paperless and is licensed under GPL-3.0-or-later.
 
 ## Run
 
@@ -15,14 +31,20 @@ Use Node 24 LTS and pnpm 9.15:
 ```sh
 pnpm install --frozen-lockfile
 cp config.example.yaml config.yaml
-# Edit URLs, document schemas, and the cutoff. Inject secrets into the environment.
+# Edit URLs and your own names. Inject secrets into the environment.
 pnpm dev
 ```
 
-The application listens on port 3765. Review documents at `/`, merge candidates
-at `/consolidation`, jobs at `/activity`, and read-only configuration at `/config`.
-Create the configured `ai:requested` tag in Paperless and add it to a document to
-request metadata processing. Configure service tags with native matching disabled.
+The application listens on port 3765. Its interface is German:
+
+- `/` shows where all documents of the archive stand.
+- `/verlauf` shows every document with its steps, errors and written values, and what
+  was there before.
+- `/einstellungen` shows the configuration and starts old documents.
+
+New documents are processed without a tag. Old ones wait until you start them under
+`/einstellungen`: try single documents first, then release all. Mistral reads each old
+document again before its fields are filled.
 
 Production deployments should run behind an authenticated reverse proxy. The UI
 has no built-in login. Docker Compose publishes port 3765 on `127.0.0.1` only.
@@ -33,21 +55,13 @@ An empty `server.allowedHosts` accepts only loopback `Host` headers (`localhost`
 when deploying behind a reverse proxy or cluster Service. Entries can include a
 port for an exact host-and-port match. Same-origin checks apply to every POST.
 
-TypeSafe Jev can be called directly (`https://api.typesafe.ai/v1/systemone`,
-model `jev-latest`) or through OpenRouter (`https://openrouter.ai/api/v1/systemone`,
-model `typesafe/jev-latest`, with `JEV_API_KEY` set to your OpenRouter key).
+The decision model is called through the OpenRouter Decisions API with your
+OpenRouter key in `DECISION_API_KEY`. The thresholds under `decision.thresholds` are
+starting values. `calibrate` shows how often the model is right on your documents.
 
-OCR requests default to a 60-second timeout plus 15 seconds per reserved page,
-with a maximum of 10 minutes. Adjust `ocr.timeoutMs` and `ocr.perPageTimeoutMs`
-for your document sizes. Daily page-budget exhaustion waits until midnight UTC
-without consuming a retry attempt.
+Polling is disabled in the example. Nothing is processed until you enable it.
 
-Polling and OCR are disabled in the example. Its future cutoff prevents historical
-documents from being sent for paid OCR accidentally. Set both deliberately before
-starting unattended work. Existing non-empty metadata is preserved for review.
-
-Environment secrets are `PAPERLESS_TOKEN`, `MISTRAL_API_KEY`, `JEV_API_KEY`,
-`LLM_API_KEY`, and optional `LOCAL_LLM_API_KEY`. Configuration comes from
+Environment secrets are `PAPERLESS_TOKEN`, `DECISION_API_KEY`, `LLM_API_KEY`, and optional `LOCAL_LLM_API_KEY`. Configuration comes from
 `PAPERLESS_LLM_CONFIG` or `./config.yaml`; the database path comes from
 `PAPERLESS_LLM_DB` or `./data/paperless.db`.
 
@@ -58,23 +72,23 @@ pnpm start
 docker compose up --build
 ```
 
-See [operation](docs/user/operation.md) for spend controls and review actions,
+See [operation](docs/user/operation.md) for recovery, old documents and upgrades,
 and [development](docs/dev/development.md) for architecture and verification.
 
 ## Commands
 
 ```sh
 pnpm cli serve
-pnpm cli reconcile
 pnpm cli calibrate
-pnpm cli consolidate
-pnpm cli undo <batchId>
+pnpm cli links --dry-run
+pnpm cli links
 ```
 
 `calibrate` reads existing document metadata as a comparison baseline. It calls
-Jev, never Mistral, and does not write Paperless metadata. `consolidate` creates
-review proposals; it does not merge automatically. `consolidate --suggest` adds
-an optional L3 catalog suggestion pass before direct Jev checks.
+the decision model, reports the token usage, and does not write Paperless metadata.
+
+`links` runs the document-link job once. With `--dry-run` it only counts pairs and calls
+no model.
 
 ## Verification
 
@@ -90,4 +104,3 @@ pnpm check:artifact
 
 All automated tests use mocked providers. `/health` checks the database;
 `/version` and `/api/version` return `{version, revision}` from the image build.
-The four bilingual legal routes retain the standalone renderer.

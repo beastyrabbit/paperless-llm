@@ -1,0 +1,223 @@
+import { enqueue, type Job } from "../db/store.js";
+import type { PaperlessDocument } from "../paperless/client.js";
+import { id, now } from "../util.js";
+import type { Context } from "./context.js";
+
+/** Prefix of the job keys for old documents, followed by the batch. */
+export const BACKFILL = "backfill:";
+/** Old documents lose their text until Mistral has read them, so only a few wait at a time. */
+const READ_AT_ONCE = 10;
+const SYNC_EVERY_MS = 300_000;
+
+const read = (ctx: Context, key: string) =>
+  (
+    ctx.db.prepare("SELECT value FROM service_state WHERE key=?").get(key) as
+      | { value: string }
+      | undefined
+  )?.value;
+const write = (ctx: Context, key: string, value: string) =>
+  ctx.db
+    .prepare(
+      "INSERT INTO service_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+    )
+    .run(key, value);
+export const lastSync = (ctx: Context) => read(ctx, "archive_synced");
+/** The text a document had before Mistral reads it again. It is only kept until then. */
+export const savedText = (ctx: Context, docId: number) => read(ctx, `text:${docId}`);
+export function saveText(ctx: Context, docId: number, text?: string) {
+  if (text) write(ctx, `text:${docId}`, text);
+  else ctx.db.prepare("DELETE FROM service_state WHERE key=?").run(`text:${docId}`);
+}
+/** Documents from before this service was started for the first time. */
+export const isOld = (ctx: Context, { added }: Pick<PaperlessDocument, "added">) =>
+  Date.parse(added) < Date.parse(read(ctx, "new_since") ?? now());
+
+/** Keeps the local list of all documents fresh enough for the pages. */
+export async function syncArchive(ctx: Context, maxAgeMs = SYNC_EVERY_MS) {
+  if (!read(ctx, "new_since")) write(ctx, "new_since", now());
+  const last = lastSync(ctx);
+  if (last && Date.now() - Date.parse(last) < maxAgeMs) return;
+  const [documents, types, correspondents] = await Promise.all([
+    ctx.paperless.listOverview(),
+    ctx.paperless.listEntities("document_type"),
+    ctx.paperless.listEntities("correspondent"),
+  ]);
+  const names = (entities: { id: number; name: string }[]) =>
+    new Map(entities.map((entity) => [entity.id, entity.name]));
+  const typeNames = names(types);
+  const senderNames = names(correspondents);
+  ctx.db.transaction(() => {
+    ctx.db.prepare("DELETE FROM documents").run();
+    const insert = ctx.db.prepare(
+      "INSERT OR REPLACE INTO documents(id,title,added,document_type,correspondent) VALUES(?,?,?,?,?)",
+    );
+    for (const doc of documents)
+      insert.run(
+        doc.id,
+        doc.title,
+        doc.added,
+        typeNames.get(doc.document_type ?? 0) ?? null,
+        senderNames.get(doc.correspondent ?? 0) ?? null,
+      );
+    write(ctx, "archive_synced", now());
+  })();
+  requestNew(ctx, documents);
+  // An empty list is more likely a missing permission than an empty archive.
+  if (documents.length) await forgetDeleted(ctx);
+}
+/** Shows the new values at once, not only after the next look at the whole archive. */
+export function refreshDocument(
+  ctx: Context,
+  doc: PaperlessDocument,
+  type?: string,
+  sender?: string,
+) {
+  ctx.db
+    .prepare("UPDATE documents SET title=?,document_type=?,correspondent=? WHERE id=?")
+    .run(doc.title, type ?? null, sender ?? null, doc.id);
+}
+/** New documents are processed without anyone asking for it. */
+function requestNew(ctx: Context, documents: PaperlessDocument[]) {
+  const known = ctx.db.prepare("SELECT 1 FROM jobs WHERE doc_id=? AND stage='metadata'");
+  for (const doc of documents)
+    if (!isOld(ctx, doc) && !known.get(doc.id))
+      enqueue(ctx.db, doc.id, "metadata", `new:${doc.id}`, ctx.configHash);
+}
+
+/** Drops open jobs of documents that were deleted in Paperless. */
+async function forgetDeleted(ctx: Context) {
+  const missing = ctx.db
+    .prepare(
+      "SELECT DISTINCT doc_id FROM jobs WHERE doc_id<>0 AND state IN ('queued','retry_wait','failed') AND doc_id NOT IN (SELECT id FROM documents)",
+    )
+    .pluck()
+    .all() as number[];
+  const forget = ctx.db.prepare(
+    "DELETE FROM jobs WHERE doc_id=? AND state NOT IN ('running','done')",
+  );
+  // The list may be older than the document, so only a clear answer counts.
+  for (const docId of missing) {
+    if (await ctx.paperless.findDocument(docId)) continue;
+    forget.run(docId);
+    saveText(ctx, docId);
+  }
+}
+
+export type Standing = "fertig" | "laeuft" | "text" | "fehler" | "offen";
+/** Where a document stands. The first rule that applies wins. */
+const STANDING = `CASE
+  WHEN ocr.state IN ('queued','running','retry_wait') THEN 'text'
+  WHEN meta.state IN ('queued','running','retry_wait') THEN 'laeuft'
+  WHEN meta.state='failed' THEN 'fehler'
+  WHEN meta.state='done' THEN 'fertig'
+  ELSE 'offen' END`;
+const DOCUMENTS = `SELECT d.*, ${STANDING} AS standing, 
+    meta.id AS metadata_job, meta.updated_at AS finished, ocr.id AS ocr_job, coalesce(ocr.state,'done')<>'done' AS job_is_ocr
+  FROM documents d
+  LEFT JOIN jobs ocr ON ocr.idempotency_key='ocr:'||d.id
+  LEFT JOIN (SELECT *, max(rowid) FROM jobs WHERE stage='metadata' GROUP BY doc_id) meta
+    ON meta.doc_id=d.id`;
+export interface ArchiveDocument {
+  id: number;
+  title: string;
+  added: string;
+  document_type: string | null;
+  correspondent: string | null;
+  standing: Standing;
+  metadata_job: string | null;
+  ocr_job: string | null;
+  /** The document hangs in the text recognition, not in the fields. */
+  job_is_ocr: number;
+}
+export function countStandings(ctx: Context): Record<Standing, number> {
+  const counts = { fertig: 0, laeuft: 0, text: 0, fehler: 0, offen: 0 };
+  const rows = ctx.db
+    .prepare(`SELECT standing, count(*) n FROM (${DOCUMENTS}) GROUP BY standing`)
+    .all() as { standing: Standing; n: number }[];
+  for (const { standing, n } of rows) counts[standing] = n;
+  return counts;
+}
+export function findDocuments(
+  ctx: Context,
+  filter: { standing?: Standing; query?: string; id?: number; limit: number },
+) {
+  const query = filter.query?.trim() ?? "";
+  return ctx.db
+    .prepare(
+      `SELECT * FROM (${DOCUMENTS}) WHERE (@only IS NOT NULL OR @standing='' AND standing<>'offen' OR standing=@standing)
+        AND (@only IS NULL OR id=@only)
+        AND (@query='' OR id=@id OR @id=-1 AND (instr(lower(title),lower(@query))>0 OR instr(lower(coalesce(correspondent,'')),lower(@query))>0))
+        ORDER BY CASE standing WHEN 'fehler' THEN 0 WHEN 'text' THEN 1 WHEN 'laeuft' THEN 2 ELSE 3 END, finished DESC, added DESC
+        LIMIT @limit`,
+    )
+    .all({
+      standing: filter.standing ?? "",
+      query,
+      id: /^\d+$/.test(query) ? Number(query) : -1,
+      only: filter.id ?? null,
+      limit: filter.limit,
+    }) as ArchiveDocument[];
+}
+
+/** New old documents may start while few of them wait for Mistral. */
+export function mayReadMore(ctx: Context) {
+  const waiting = ctx.db
+    .prepare("SELECT count(*) FROM jobs WHERE stage='ocr' AND state NOT IN ('done','failed')")
+    .pluck()
+    .get() as number;
+  return waiting < READ_AT_ONCE;
+}
+/** Queues documents nobody has worked on yet, the newest first. */
+export function startBackfill(ctx: Context, size: number) {
+  const documents = ctx.db
+    .prepare(`SELECT id FROM (${DOCUMENTS}) WHERE standing='offen' ORDER BY added DESC LIMIT ?`)
+    .pluck()
+    .all(size) as number[];
+  const batch = id();
+  ctx.db.transaction(() => {
+    for (const docId of documents)
+      enqueue(ctx.db, docId, "metadata", `${BACKFILL}${batch}:${docId}`, ctx.configHash);
+  })();
+  return documents.length;
+}
+/** Processes one document, also if it is finished or failed. False if it is unknown or in work. */
+export function processOne(ctx: Context, docId: number) {
+  const [doc] = findDocuments(ctx, { id: docId, limit: 1 });
+  if (!doc || ["laeuft", "text"].includes(doc.standing)) return false;
+  // Not part of a batch, so it does not wait behind one.
+  enqueue(ctx.db, docId, "metadata", `pick:${id()}`, ctx.configHash);
+  return true;
+}
+/** Takes back what has not started. The running document is finished. */
+export const stopBackfill = (ctx: Context) =>
+  ctx.db
+    .prepare(
+      `DELETE FROM jobs WHERE idempotency_key LIKE '${BACKFILL}%' AND state='queued' AND attempts=0`,
+    )
+    .run().changes;
+export interface Batch {
+  size: number;
+  finished: number;
+  open: number;
+  started: string;
+}
+export function currentBatch(ctx: Context): Batch | undefined {
+  const last = ctx.db
+    .prepare(
+      `SELECT * FROM jobs WHERE idempotency_key LIKE '${BACKFILL}%' ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get() as Job | undefined;
+  if (!last) return;
+  const batch = last.idempotency_key.split(":")[1];
+  const { size, open } = ctx.db
+    .prepare(
+      "SELECT count(*) size, sum(state IN ('queued','running','retry_wait')) open FROM jobs WHERE idempotency_key LIKE ?",
+    )
+    .get(`${BACKFILL}${batch}:%`) as { size: number; open: number };
+  return {
+    size,
+    open,
+    finished: size - open,
+    started: last.created_at,
+  };
+}

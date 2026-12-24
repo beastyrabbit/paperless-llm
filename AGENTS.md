@@ -19,11 +19,15 @@ Project context: https://memex.eland-vega.ts.net/pages/projects/paperless-local-
 - Keep configuration and schemas in TypeScript and GitOps YAML. Secrets come only
   from environment variables. Never log provider bodies or raw credentials.
 - Tests mock HTTP and providers. Never call a live AI provider from a test.
-- Preserve the OCR uncertain state and pre-call budget reservation. Never
-  automatically repeat an ambiguous paid request unless explicitly configured.
+- Mistral is the only OCR. Never add Tesseract or another fallback, not even for a
+  failure. A document that cannot be read waits and is tried again.
+- Everything runs without a person. Never add a step that waits for a decision. The
+  stronger model decides about new types and senders.
+- This service performs no OCR itself. It reads the text Paperless stores. `ocr-plugin/` is a
+  separate Python package that runs inside Paperless, under GPL-3.0-or-later. Test it
+  with `ocr-plugin/run-tests.sh` (needs Docker). Never call Mistral from a test.
 - Mutate Paperless tags only through bulk modify_tags deltas.
-- Preserve human edits and unrelated custom fields. Verify remote writes.
+- Preserve what a person changed after the service, and unrelated custom fields. Verify remote writes.
 - Run smoke checks during implementation; full verification follows completion.
-- Use pnpm commands for dependency changes. Preserve release-script tests and
-  bilingual legal routes.
+- Use pnpm commands for dependency changes. Preserve release-script tests.
 - No Effect, Next.js, TinyBase, Qdrant, Pi runtime, or heavy ORM.

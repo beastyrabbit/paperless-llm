@@ -1,58 +1,144 @@
 # Operation
 
-## Spend controls and recovery
+## Processing and recovery
 
-OCR discovery uses `added >= ocr.notBefore`, independently of service tags.
-Set the cutoff to the first date you intend to process. A known Paperless page
-count is required; unknown page counts stop before any paid request.
-The daily budget reserves each document's page count before calling Mistral.
-Reservations include ambiguous calls, since the provider may have billed them.
+The service processes every document that is added after its first start. For a second
+run, use "Noch einmal bearbeiten" in `/verlauf` or add the tag `ai:requested`.
 
-The worker writes the full result to SQLite before editing Paperless. A pending
-version label identifies incomplete write-back, and a done label follows content
-read-back verification. In-place writes fall back to a byte-distinct PDF version
-when root relabelling returns 400, 404, or 405.
+Each step is saved in SQLite, so a retry continues without repeating finished
+provider calls. The service distinguishes two kinds of problems:
 
-A crash or timeout during paid OCR produces an uncertain job. The default never
-retries it automatically. In Activity, confirm a possible second charge to retry.
-`allowAutoRetryUncertain` is an explicit override of that default.
+- **A service does not answer** (network errors, HTTP 408, 429 and 5xx, a refused
+  key). The document waits and is tried again for as long as it takes, at most one
+  hour apart.
+- **A model gives unusable answers.** After three attempts the document gets
+  `ai:failed` and is listed at the top of `/verlauf`. "Jetzt versuchen" continues
+  after the last finished step.
 
-`reconcile` rebuilds completed sources from done markers without OCR. Pending
-markers without a saved result remain uncertain. After a version-upload response
-is lost, inspect the pending version in Paperless and reconcile before retrying;
-the worker will not blindly create another derivative.
+Changing the configuration restarts unfinished documents from the first step.
 
-Keep the SQLite database on durable local storage. Back up the database with
-SQLite's backup API or stop the service before copying the database and WAL files.
-DB loss preserves OCR spend markers in Paperless but loses review, undo, and
-ownership history. Non-empty metadata then receives human-edit protection.
+Keep the SQLite database on durable local storage. Losing it loses
+the record of which values a person has changed. Those may then be corrected again.
 
-## Review
+## Documents without text
 
-Jev picks from bounded catalog shortlists. New entities are proposals, never
-automatic creations. Approving or mapping one proposal resolves its waiting
-documents. Rejected entity names remain deduplicated.
+Only Mistral reads documents. If it cannot, the plugin stores the document with a
+marker such as `[OCR pending: ...]` as its text. The original is safe in Paperless.
+This service looks for the markers, asks Paperless once an hour to read the
+document again, and starts the fields when the text is there.
 
-Dependency-aware staging holds every field if the document type is unresolved.
-Once the type passes, independent passing fields can apply. Titles wait for
-their template inputs. Document staging holds the entire proposal whenever any
-field needs review. A second read before writes catches edits made since staging.
+A document in which Mistral finds no text, for example a photo, is finished without
+fields. A document Mistral cannot read, because the file is unusable or because five
+attempts broke off, is listed as failed in `/verlauf`. "Jetzt versuchen" reads it again.
+See the [plugin documentation](../../ocr-plugin/README.md#documents-without-text).
 
-Review approvals use the staged original value as a precondition. If someone
-changed it in Paperless after staging, the service keeps the staged item instead
-of overwriting the newer value. Unrelated tags and custom fields are preserved.
+## Old documents
 
-## Consolidation
+Documents from before the first start wait until you start them under `/einstellungen`:
+one by its number or its address in Paperless, the next one, the next ten, or all. Check the first results in `/verlauf`,
+which shows every written value, the previous one and the passage it was read from.
 
-Scans compare normalized names, trigrams, and aliases. Every proposed member is
-checked directly against the canonical entity. Approval records each reassignment
-under one batch. Reference checks are conservative: an opaque matching reference
-can keep the retired entity with a warning.
+Mistral reads each old document again first. The service sets its text to
+`[OCR pending: not read yet]`, keeps a copy of the old text until the new one is there,
+and asks Paperless to reprocess the document. At most ten documents wait at a time, so
+the archive stays searchable. New documents always go first. The page budget of the
+plugin (`PAPERLESS_MISTRAL_PAGES_PER_DAY`) limits how many documents a day are read.
 
-Undo reverses recorded fields only when their current values still match the
-merge. If an entity was deleted, undo recreates it with native matching disabled;
-Paperless can assign a new ID. The response lists exact per-change outcomes.
-Externally modified fields are skipped.
+A document Mistral finds no text in or cannot read gets its old text back, but no field
+is filled from it. Files Mistral does not read, such as e-mails, keep their text and are
+processed with it. So are documents that Mistral has already read for version 1.0.0.
+
+## Models
+
+| Setting | Task |
+| --- | --- |
+| `decision.model` | Chooses type, tags, storage path and select fields |
+| `llm.cloud.model` | Searches the sender, reads all other fields |
+| `llm.cloud.checkModel` | Decides about new and replaced types and senders, doubtful values and links |
+
+Without `checkModel` the normal model does both.
+
+## Fields
+
+The fields come from Paperless. A new custom field is filled without configuration.
+Rules under `fields` are optional:
+
+```yaml
+owner:
+  names: [Alex Example]   # the recipient, never the sender
+fields:
+  Invoice total:
+    description: Gross amount to pay, including tax
+    documentTypes: [Invoice]   # only for these types
+  Private note:
+    ignore: true               # never touched
+tags:
+  curated:
+    finance: Financial and banking documents   # what the tag means
+  ignore: [inbox]                              # never set
+```
+
+- **Document type and sender:** missing entries are created, but only after the
+  stronger model has looked for an existing one. Add your own names under
+  `owner.names`, so that the recipient is never taken for the sender.
+- **Existing values:** values from before the first run may be wrong and are corrected.
+  The stronger model decides. Only the title is up to the normal model, which keeps a
+  good one. Tags, storage path, select and yes/no fields that are set stay as they are. A
+  value you change afterwards always stays, also if you remove it.
+- **Tags:** only existing tags are added. None are removed.
+- **Storage path:** chosen from the existing paths. Paths are never created.
+- **Custom fields:** all kinds except document links, which have their own job. A
+  field without a value in the document stays as it is in Paperless. `string` is
+  limited to 128 characters by Paperless.
+
+## Document links
+
+The link job is separate from metadata processing. It has its own schedule, runs
+even with polling disabled. A failure affects neither import nor metadata.
+
+```yaml
+documentLinks:
+  enabled: true
+  intervalDays: 7
+  fields:
+    Related documents: # custom field of type "document link"
+      matchFields: [invoice_number, contract_number]
+      minLength: 6
+      maxGroupSize: 10
+```
+
+Two documents belong together if a number from a `matchFields` field of one
+appears in the text or in the same kind of field of the other. If both have the
+same correspondent, the link is written. Otherwise the stronger model decides. Numbers
+shorter than `minLength` or shared by more than `maxGroupSize` documents are
+ignored, which keeps customer numbers from linking everything.
+
+The job only adds links. It does not repeat a link you removed or a pair it has rejected.
+Documents that wait for metadata processing are left for the next run. The overview
+shows the last run. A failed run is repeated after one day. Try the rules first with
+`node dist/cli.js links --dry-run`.
+
+## Upgrading from 1.0.0
+
+Install the plugin in Paperless as well. Without it, nothing reads new documents with
+Mistral.
+
+- `documentTypes` stops startup if it is not empty. All Paperless fields are filled
+  now. Move descriptions and restrictions to `fields`.
+- `stagingMode: document` stops startup, because ignoring it would write fields that
+  used to wait for a person.
+- A configuration without `decision` stops startup, because documents would go to another
+  provider. Add `decision` as in `config.example.yaml` and set `DECISION_API_KEY` to an
+  OpenRouter key. `JEV_API_KEY` is no longer read, and the old thresholds do not carry
+  over.
+- `ocr`, `stagingMode: dependency_aware` and `polling.maxAttempts` are ignored with a
+  startup warning for one release. Remove them after the new version runs, not before:
+  1.0.0 requires `ocr`.
+- `MISTRAL_API_KEY` is no longer read. The key belongs to Paperless.
+
+The database migration keeps verified field changes and which documents Mistral has
+read. The rest is deleted, and every document counts as not processed yet.
+Version 1.0.0 cannot open the migrated database.
 
 ## Deployment
 
