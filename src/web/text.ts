@@ -107,7 +107,7 @@ export function explain(raw: string): { title: string; text: string } {
       title: `${service} lehnt den Zugang ab`,
       text: `Schlüssel oder Guthaben stimmen nicht (HTTP ${http[2]}). Das Dokument wartet, bis das behoben ist.`,
     };
-  if (service)
+  if (service && !raw.endsWith("is not JSON"))
     return {
       title: `${service} antwortet nicht`,
       text: "Das Dokument wartet und wird von selbst weiter versucht.",
@@ -164,6 +164,11 @@ const messages: [RegExp, string, string][] = [
     /not readable/,
     "Der Text ist nicht lesbar",
     "Der Scan ergibt nur Zeichensalat. Scanne das Dokument neu oder fülle die Felder in Paperless aus.",
+  ],
+  [
+    /another form than expected|is not JSON/,
+    "Ein Dienst gab keine brauchbare Antwort",
+    "Drei Versuche sind gescheitert. Ein neuer Versuch macht beim letzten fertigen Schritt weiter.",
   ],
   [
     /requested structure|refused|cut off/,

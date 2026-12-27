@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
 
 export const now = () => new Date().toISOString();
 export const id = () => randomUUID();
@@ -11,6 +12,11 @@ export const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stri
 export const empty = (value: unknown) =>
   value === null || value === undefined || value === "" || (Array.isArray(value) && !value.length);
 
+/** The message to keep. Schema errors name keys of the answer, which can hold document text. */
+export function safeMessage(error: unknown, fallback: string) {
+  if (error instanceof z.ZodError) return "A service gave an answer of another form than expected";
+  return error instanceof Error ? error.message.slice(0, 300) : fallback;
+}
 export class HttpError extends Error {
   constructor(
     readonly status: number,
@@ -64,7 +70,19 @@ export async function fetchJson(
     throw new HttpError(response.status, service);
   }
   if (response.status === 204) return null;
-  return response.json();
+  let body: string;
+  try {
+    body = await response.text();
+  } catch {
+    noteHealth(service, false);
+    throw new NetworkError(service);
+  }
+  try {
+    return JSON.parse(body);
+  } catch {
+    // The message of the parser quotes the answer.
+    throw new Error(`${service}: the answer is not JSON`);
+  }
 }
 
 export function endpoint(base: string, path: string): string {

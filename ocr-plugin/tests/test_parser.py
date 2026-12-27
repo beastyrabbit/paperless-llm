@@ -104,7 +104,13 @@ def test_paperless_discovers_and_prefers_the_plugin(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("API_KEY", ""), ("PAGES_PER_DAY", "many"), ("ENDPOINT", "ftp://x"), ("ON_REQUEST", "yes")],
+    [
+        ("API_KEY", ""),
+        ("PAGES_PER_DAY", "many"),
+        ("ENDPOINT", "ftp://x"),
+        ("ON_REQUEST", "yes"),
+        ("ON_REQUEST", " "),
+    ],
 )
 def test_document_waits_while_settings_are_unusable(
     scan: Path, mistral: Mistral, monkeypatch: pytest.MonkeyPatch, name: str, value: str

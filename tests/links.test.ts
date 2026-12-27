@@ -155,6 +155,17 @@ describe("link run", () => {
         .all(),
     ).toEqual([{ status: "applied" }]);
   });
+  it("leaves an ignored field and one without a rule alone, also after a failed run", async () => {
+    setup();
+    fixture.fail = (_url, init) => (init.method === "PATCH" ? respond({}, 503) : undefined);
+    await expect(linkDocuments(fixture.ctx)).rejects.toThrow("503");
+    fixture.fail = undefined;
+    fixture.ctx.config.fields.related = { ignore: true };
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0 });
+    fixture.ctx.config.documentLinks.fields = {};
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0 });
+    expect(links(2)).toBeUndefined();
+  });
   it("does not lose a field when metadata and links are written at the same time", async () => {
     setup();
     const type = { field: "document_type", value: 2 };

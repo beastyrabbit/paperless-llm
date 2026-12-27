@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { parse } from "yaml";
+import { parse, YAMLParseError } from "yaml";
 import { sha256 } from "../util.js";
 import { configSchema } from "./schema.js";
 
@@ -53,9 +53,20 @@ export function parseConfig(value: unknown) {
   const config = configSchema.parse(raw);
   return { config, configHash: sha256(canonical(config)), retired };
 }
+/** The message of the parser quotes the line, which may hold a password. */
+function readYaml(text: string): unknown {
+  try {
+    // Warnings would quote it as well.
+    return parse(text, { logLevel: "error" });
+  } catch (error) {
+    const line = error instanceof YAMLParseError ? error.linePos?.[0].line : undefined;
+    const place = line ? `, see line ${line}` : "";
+    throw new Error(`the configuration is not valid YAML${place}`);
+  }
+}
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const { retired, ...loaded } = parseConfig(
-    parse(readFileSync(env.PAPERLESS_LLM_CONFIG ?? "./config.yaml", "utf8")),
+    readYaml(readFileSync(env.PAPERLESS_LLM_CONFIG ?? "./config.yaml", "utf8")),
   );
   if (retired.length)
     console.warn(

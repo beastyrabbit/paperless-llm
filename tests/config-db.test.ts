@@ -77,6 +77,21 @@ describe("configuration", () => {
     expect(() => parseConfig({ ...legacy, decision: undefined })).toThrow("configure decision");
     expect(() => parseConfig({ ...raw, decision: undefined })).toThrow("decision");
   });
+  it("does not quote the configuration when it is no valid YAML", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");
+    writeFileSync(
+      path,
+      'llm: !env "http://user:hidden@llm.test"\npaperless:\n  url: "http://user:hidden@paperless.test\n',
+    );
+    const warnings = [vi.spyOn(process, "emitWarning"), vi.spyOn(console, "warn")];
+    const load = () => loadConfig({ PAPERLESS_LLM_CONFIG: path, PAPERLESS_TOKEN: "fixture" });
+    expect(load).toThrow("not valid YAML, see line");
+    expect(load).not.toThrow("hidden");
+    for (const warning of warnings) {
+      expect(warning).not.toHaveBeenCalled();
+      warning.mockRestore();
+    }
+  });
   it("never uses the key of the former provider", () => {
     const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");
     writeFileSync(path, readFileSync("config.example.yaml"));

@@ -35,8 +35,9 @@ def _number(env: Mapping[str, str], name: str, default: int, minimum: int) -> in
 
 
 def _switch(env: Mapping[str, str], name: str) -> bool:
-    raw = env.get(PREFIX + name, "").strip().lower()
-    if raw not in ("", "true", "false"):
+    # An empty value would silently turn off what the image has turned on.
+    raw = env.get(PREFIX + name, "false").strip().lower()
+    if raw not in ("true", "false"):
         raise ConfigError(f"{PREFIX}{name} must be true or false")
     return raw == "true"
 
