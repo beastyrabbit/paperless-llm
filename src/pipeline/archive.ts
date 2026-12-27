@@ -157,12 +157,12 @@ function requestNew(ctx: Context, documents: PaperlessDocument[]) {
 async function forgetDeleted(ctx: Context) {
   const missing = ctx.db
     .prepare(
-      "SELECT DISTINCT doc_id FROM jobs WHERE doc_id<>0 AND state IN ('queued','retry_wait','failed') AND doc_id NOT IN (SELECT id FROM documents)",
+      "SELECT DISTINCT doc_id FROM jobs WHERE doc_id<>0 AND (state IN ('queued','retry_wait','failed') OR stage='ocr' AND state='running') AND doc_id NOT IN (SELECT id FROM documents)",
     )
     .pluck()
     .all() as number[];
   const forget = ctx.db.prepare(
-    "DELETE FROM jobs WHERE doc_id=? AND state NOT IN ('running','done')",
+    "DELETE FROM jobs WHERE doc_id=? AND state<>'done' AND NOT (stage='metadata' AND state='running')",
   );
   // The list may be older than the document, so only a clear answer counts.
   for (const docId of missing) {

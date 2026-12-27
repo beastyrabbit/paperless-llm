@@ -162,6 +162,24 @@ describe("one document", () => {
     expect(doc().custom_fields).toContainEqual({ field: 104, value: false });
     expect(doc().custom_fields.some(({ field }) => field === 105)).toBe(false);
   });
+  it("leaves out fields of the former type when somebody changes it in the meantime", async () => {
+    setup({ document_type: 2 });
+    doc().content = `Neue Firma\n${doc().content}`;
+    fixture.catalog.document_types.push({ id: 3, name: "Letter" });
+    fixture.ctx.config.fields.category = { documentTypes: ["Invoice"], ignore: false };
+    fixture.sender = () => [
+      ["search_senders", { query: "Neue Firma" }],
+      ["answer", { decision: "new", id: null, name: "Neue Firma", quote: "Neue Firma" }],
+    ];
+    fixture.fail = (url, init) => {
+      if (init.method === "POST" && url.pathname.endsWith("/correspondents/"))
+        doc().document_type = 3;
+      return undefined;
+    };
+    await worker.tick();
+    expect(doc().document_type).toBe(3);
+    expect(doc().custom_fields.some(({ field }) => field === 105)).toBe(false);
+  });
   it("asks for choice fields of a type that the first request did not know", async () => {
     setup();
     fixture.ctx.config.fields.category = { documentTypes: ["Invoice"], ignore: false };
@@ -449,6 +467,8 @@ describe("old documents", () => {
     await worker.tick();
     startBackfill(fixture.ctx, 2);
     await worker.tick();
+    await worker.tick();
+    expect(jobs("ocr")).toMatchObject([{ state: "running" }, { state: "running" }]);
     const trashed = doc();
     fixture.trash.set(1, trashed);
     fixture.docs.delete(1);
@@ -458,6 +478,7 @@ describe("old documents", () => {
     fixture.trash.clear();
     fixture.db.prepare("DELETE FROM service_state WHERE key='archive_synced'").run();
     await worker.tick();
+    expect(doc().content).toBe("Alter Text");
     const before = reprocessed().filter((id) => id === 1).length;
     expect(processOne(fixture.ctx, 1)).toBe(true);
     await worker.tick();
@@ -467,6 +488,37 @@ describe("old documents", () => {
     await worker.tick();
     expect(jobs().filter(({ doc_id }) => doc_id === 1)).toMatchObject([{ state: "done" }]);
     expect(doc().document_type).toBe(2);
+  });
+  it("get their text back when a batch is stopped while the queue looks at them", async () => {
+    setup();
+    fixture.docs.set(1, old(1));
+    await worker.tick();
+    startBackfill(fixture.ctx, 1);
+    await worker.tick();
+    fixture.fail = (url) => {
+      if (url.searchParams.has("id__in")) stopBackfill(fixture.ctx);
+      return undefined;
+    };
+    await worker.tick();
+    await worker.tick();
+    expect(doc().content).toBe("Alter Text");
+    expect(reprocessed()).toEqual([]);
+  });
+  it("get their text back when Paperless stored the marker but its answer was lost", async () => {
+    setup();
+    fixture.docs.set(1, old(1));
+    await worker.tick();
+    startBackfill(fixture.ctx, 1);
+    fixture.fail = (_url, init) => {
+      if (init.method !== "PATCH" || !String(init.body).includes("OCR pending")) return;
+      doc().content = "[OCR pending: not read yet]";
+      return respond({}, 502);
+    };
+    await worker.tick();
+    fixture.fail = undefined;
+    stopBackfill(fixture.ctx);
+    await worker.tick();
+    expect(doc().content).toBe("Alter Text");
   });
   it("get their text back when a batch is stopped before Mistral was asked", async () => {
     setup();

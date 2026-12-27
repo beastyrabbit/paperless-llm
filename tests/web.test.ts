@@ -236,6 +236,28 @@ describe("the automatic switch", () => {
     await worker.tick();
     expect(jobs("ocr").filter(({ state }) => state === "running")).toHaveLength(2);
   });
+  it("finishes a document whose first question got no answer", async () => {
+    start();
+    fixture.fail = (url) => (url.host === "decision.test" ? respond({}, 503) : undefined);
+    const worker = new Worker(fixture.ctx);
+    await worker.tick();
+    await post("/automatik", { an: "nein" });
+    fixture.fail = undefined;
+    updateJob(fixture.db, jobs()[0]?.id ?? "", { next_attempt_at: null });
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+  });
+  it("takes back a document Paperless refused to read", async () => {
+    start();
+    doc().content = `[OCR pending: ${NOT_REQUESTED}]`;
+    fixture.fail = (url) => (url.pathname.endsWith("/reprocess/") ? respond({}, 403) : undefined);
+    const worker = new Worker(fixture.ctx);
+    await worker.tick();
+    await worker.tick();
+    expect(jobs("ocr")).toMatchObject([{ state: "retry_wait", attempts: 0 }]);
+    await post("/automatik", { an: "nein" });
+    expect(jobs()).toEqual([]);
+  });
   it("gives an old text back when nothing was sent before it was turned off", async () => {
     start();
     const values = { content: "Alter Text", tags: [10], added: "2025-01-01T00:00:00Z" };

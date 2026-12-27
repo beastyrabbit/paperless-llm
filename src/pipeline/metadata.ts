@@ -121,6 +121,7 @@ async function settle(
         });
   save();
   const [newType] = await toCandidate(ctx, doc, catalog, "document_type", progress.type);
+  const newSender = await toCandidate(ctx, doc, catalog, "correspondent", progress.sender);
   // Somebody may have set another type while the models were working.
   const current = await ctx.paperless.getDocument(doc.id);
   const changed = humanOwned(ctx, current, { field: "document_type" });
@@ -134,7 +135,7 @@ async function settle(
   await applyCandidates(ctx, doc.id, [
     ...fields.filter(({ field }) => !field.startsWith("custom:") || applies.has(field)),
     ...(newType ? [newType] : []),
-    ...(await toCandidate(ctx, doc, catalog, "correspondent", progress.sender)),
+    ...newSender,
   ]);
   progress.choicesApplied = true;
   save();
@@ -224,7 +225,7 @@ export async function metadata(base: Context, job: Job) {
   save();
   if (!progress.choicesApplied) {
     const catalog = await ctx.paperless.catalog();
-    if (!progress.decisions && isWithdrawn(ctx, job)) {
+    if (!progress.times?.choice && isWithdrawn(ctx, job)) {
       // Turned off since the job was claimed, and nothing has been sent yet.
       ctx.db.prepare("DELETE FROM jobs WHERE id=?").run(job.id);
       return;

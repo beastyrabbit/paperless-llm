@@ -1,6 +1,6 @@
 import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
-import { id, json, NetworkError, now, parseJson } from "../util.js";
+import { HttpError, id, json, NetworkError, now, parseJson } from "../util.js";
 import { serviceTags } from "./apply.js";
 import {
   documentsWithSavedText,
@@ -102,6 +102,13 @@ async function restoreText(ctx: Context, docId: number) {
   saveText(ctx, docId);
 }
 const ACTIVE = "stage='metadata' AND state IN ('queued','running','retry_wait')";
+/** True if nobody works on this document any more, so its old text belongs back into it. */
+function isAbandoned(ctx: Context, docId: number) {
+  const ocr = jobOf(ctx, docId);
+  if (wasGivenUp(ocr)) return true;
+  const active = ctx.db.prepare(`SELECT 1 FROM jobs WHERE doc_id=? AND ${ACTIVE}`).get(docId);
+  return !active && (!ocr || ocr.state === "done");
+}
 /** Whether Mistral may be asked now. The switch may have been turned off since the job began. */
 function mayAsk(ctx: Context, ocr: Job) {
   const job = ctx.db
@@ -155,7 +162,13 @@ async function reprocess(ctx: Context, job: Job) {
     await ctx.paperless.reprocess(job.doc_id);
   } catch (error) {
     // One refused document must not hold up the others. It has its turn again in an hour.
-    updateJob(ctx.db, job.id, { state: "retry_wait", lease_expires_at: null });
+    const refused = error instanceof HttpError && !error.transient;
+    updateJob(ctx.db, job.id, {
+      state: "retry_wait",
+      lease_expires_at: null,
+      // Nothing has reached Mistral then.
+      ...(refused && { attempts: job.attempts, response_json: job.response_json }),
+    });
     // Paperless itself is down. The others would only wait for the same timeout.
     if (error instanceof NetworkError) throw error;
   }
@@ -178,15 +191,17 @@ export async function tendOcrQueue(ctx: Context) {
     }
   };
   for (const docId of documentsWithSavedText(ctx))
-    if (wasGivenUp(jobOf(ctx, docId))) await guarded(() => restoreText(ctx, docId));
+    if (isAbandoned(ctx, docId)) await guarded(() => restoreText(ctx, docId));
   const jobs = ctx.db
     .prepare("SELECT * FROM jobs WHERE stage='ocr' AND state<>'done' ORDER BY next_attempt_at")
     .all() as Job[];
   const documents = await ctx.paperless.listByIds(jobs.map(({ doc_id }) => doc_id));
   const unread = new Set<number>();
   for (const doc of documents) {
-    const job = jobs.find(({ doc_id }) => doc_id === doc.id);
-    if (job && ocrState(doc.content).state === "ready") release(ctx, job);
+    // It may have been withdrawn while the documents were fetched.
+    const job = jobOf(ctx, doc.id);
+    if (!job || job.state === "done") continue;
+    if (ocrState(doc.content).state === "ready") release(ctx, job);
     else {
       unread.add(doc.id);
       await guarded(() => queue(ctx, doc));
