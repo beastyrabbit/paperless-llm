@@ -86,6 +86,14 @@ describe("link matching", () => {
     });
     expect(result.pairs).toMatchObject([{ doc: 2, target: 1, certain: false }]);
   });
+  it("finds every spelling, whichever owner comes first", async () => {
+    const owners = [owner(1, "RE20260012"), owner(2, "RE-20260012"), owner(3, "RE2026-0012")];
+    const texts = [mention(4, "Zu RE-2026-0012"), mention(5, "Zu RE2026 0012")];
+    for (const order of [owners, owners.toReversed()]) {
+      const { pairs } = await matchLinks([...order, ...texts], [103], rule);
+      expect(new Set(pairs.map(({ doc }) => doc).filter((id) => id > 3))).toEqual(new Set([4, 5]));
+    }
+  });
   it("does not mix up numbers of different fields", async () => {
     const contract = owner(2, "AB-1234");
     contract.custom_fields = [{ field: 104, value: "AB-1234" }];

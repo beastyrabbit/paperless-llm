@@ -180,6 +180,35 @@ describe("one document", () => {
     expect(doc().document_type).toBe(3);
     expect(doc().custom_fields.some(({ field }) => field === 105)).toBe(false);
   });
+  it("leaves out read fields of the former type when somebody changes it meanwhile", async () => {
+    setup({ document_type: 2 });
+    fixture.catalog.document_types.push({ id: 3, name: "Letter" });
+    fixture.ctx.config.fields.invoice_number = { documentTypes: ["Invoice"], ignore: false };
+    const read = fixture.llm.document_fields;
+    fixture.llm.document_fields = (input) => {
+      doc().document_type = 3;
+      return read?.(input);
+    };
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(written()).toHaveProperty("custom:total");
+    expect(written()).not.toHaveProperty("custom:invoice_number");
+  });
+  it("respects what a person changed in a field that was renamed later", async () => {
+    setup();
+    await worker.tick();
+    const number = doc().custom_fields.find(({ field }) => field === 103);
+    if (number) number.value = "Von Hand";
+    for (const field of fixture.catalog.custom_fields)
+      if (field.id === 103) field.name = "Belegnummer";
+    fixture.llm.document_fields = () => ({
+      '"Belegnummer"': { value: "12345", quote: "Invoice 12345" },
+    });
+    doc().tags = [10];
+    await worker.tick();
+    expect(jobs().at(-1)?.state).toBe("done");
+    expect(doc().custom_fields).toContainEqual({ field: 103, value: "Von Hand" });
+  });
   it("asks for choice fields of a type that the first request did not know", async () => {
     setup();
     fixture.ctx.config.fields.category = { documentTypes: ["Invoice"], ignore: false };

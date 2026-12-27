@@ -241,7 +241,17 @@ export async function metadata(base: Context, job: Job) {
     read(ctx, doc, catalog, { type, correspondent }, progress, save),
   );
   await during(progress, save, "write", async () => {
-    await applyCandidates(ctx, doc.id, values);
+    // Reading takes a while. Somebody may have set another type since then.
+    const { document_type } = await ctx.paperless.getDocument(doc.id);
+    const current = catalog.document_types.find(({ id }) => id === document_type)?.name;
+    const applies = new Set(
+      customFields(ctx.config, catalog, current).map(({ name }) => `custom:${name}`),
+    );
+    await applyCandidates(
+      ctx,
+      doc.id,
+      values.filter(({ field }) => !field.startsWith("custom:") || applies.has(field)),
+    );
     refreshDocument(ctx, await ctx.paperless.getDocument(doc.id), type, correspondent);
     await serviceTags(ctx, doc.id, "clean");
   });

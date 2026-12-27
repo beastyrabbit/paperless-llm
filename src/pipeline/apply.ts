@@ -41,12 +41,20 @@ export function isImportDefault(doc: PaperlessDocument, field: string, current: 
   const dot = file.lastIndexOf(".");
   return field === "title" && current === (dot > 0 ? file.slice(0, dot) : file).slice(0, 128);
 }
-const lastKnown = (ctx: Context, docId: number, field: string) =>
-  ctx.db
+/** The last value the service has seen or written. Entries are found by id, so they can be renamed. */
+function lastKnown(ctx: Context, docId: number, field: string, checks: Checks = {}) {
+  const key = isTag(field) ? "tagId" : "customFieldId";
+  const id = isLink(field) ? null : (checks[key] ?? null);
+  return ctx.db
     .prepare(
-      "SELECT * FROM changes WHERE doc_id=? AND field_name=? AND status='applied' AND verified_at IS NOT NULL ORDER BY applied_at DESC, rowid DESC LIMIT 1",
+      `SELECT * FROM changes WHERE doc_id=@docId AND status='applied' AND verified_at IS NOT NULL
+        AND field_name NOT LIKE 'link:%'
+        AND (json_extract(check_results_json,@path)=@id
+          OR field_name=@field AND (@id IS NULL OR json_extract(check_results_json,@path) IS NULL))
+        ORDER BY applied_at DESC, rowid DESC LIMIT 1`,
     )
-    .get(docId, field) as Change | undefined;
+    .get({ docId, field, id, path: `$.${key}` }) as Change | undefined;
+}
 /**
  * Remembers what every field holds before the service first works on a document. Any other value
  * that shows up later, and any that disappears, was a person.
@@ -64,7 +72,7 @@ export function rememberValues(ctx: Context, doc: PaperlessDocument, catalog: Ca
   ];
   ctx.db.transaction(() => {
     for (const { field, checks } of fields) {
-      if (lastKnown(ctx, doc.id, field)) continue;
+      if (lastKnown(ctx, doc.id, field, checks)) continue;
       const value = fieldValue(doc, field, checks);
       const change = { docId: doc.id, field, original: value, proposed: value };
       const changeId = recordChange(ctx.db, { ...change, checks: { ...checks, found: true } });
@@ -83,7 +91,7 @@ export function humanOwned(
   doc: PaperlessDocument,
   { field, checks }: Pick<Candidate, "field" | "checks">,
 ) {
-  const last = lastKnown(ctx, doc.id, field);
+  const last = lastKnown(ctx, doc.id, field, checks);
   // Fields are asked about by name alone as well, so the ids come from the record.
   return (
     last !== undefined && !equal(fieldValue(doc, field, checks ?? checksOf(last)), proposedOf(last))

@@ -32,6 +32,14 @@ interface Reference {
 }
 type Mentions = Map<string, Map<number, string>>;
 
+/** Splits a number wherever one of two spellings has a separator. All are optional in the search. */
+function splitAtBoth(number: string, ...spellings: string[][]) {
+  const ends = spellings.flatMap((parts) =>
+    parts.map((_, index) => parts.slice(0, index + 1).join("").length),
+  );
+  const cuts = [...new Set([0, ...ends])].sort((a, b) => a - b);
+  return cuts.slice(1).map((end, index) => number.slice(cuts[index], end));
+}
 function collectReferences(
   documents: PaperlessDocument[],
   matchFieldIds: number[],
@@ -52,6 +60,7 @@ function collectReferences(
         parts,
         owners: new Set(),
       };
+      entry.parts = splitAtBoth(number, entry.parts, parts);
       entry.owners.add(doc.id);
       references.set(key, entry);
     }
