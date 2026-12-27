@@ -247,10 +247,11 @@ describe("the automatic switch", () => {
     await worker.tick();
     expect(jobs()).toMatchObject([{ state: "done" }]);
   });
-  it("takes back a document Paperless refused to read", async () => {
+  it.each([403, 429])("takes back a document Paperless refused with HTTP %i", async (status) => {
     start();
     doc().content = `[OCR pending: ${NOT_REQUESTED}]`;
-    fixture.fail = (url) => (url.pathname.endsWith("/reprocess/") ? respond({}, 403) : undefined);
+    fixture.fail = (url) =>
+      url.pathname.endsWith("/reprocess/") ? respond({}, status) : undefined;
     const worker = new Worker(fixture.ctx);
     await worker.tick();
     await worker.tick();

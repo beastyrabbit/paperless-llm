@@ -162,7 +162,8 @@ async function reprocess(ctx: Context, job: Job) {
     await ctx.paperless.reprocess(job.doc_id);
   } catch (error) {
     // One refused document must not hold up the others. It has its turn again in an hour.
-    const refused = error instanceof HttpError && !error.transient;
+    // After a timeout or an error of the server it may have been accepted all the same.
+    const refused = error instanceof HttpError && error.status < 500 && error.status !== 408;
     updateJob(ctx.db, job.id, {
       state: "retry_wait",
       lease_expires_at: null,
