@@ -9,7 +9,7 @@ import {
   rememberValues,
   serviceTags,
 } from "./apply.js";
-import { isAutomatic, isAutomaticJob, refreshDocument } from "./archive.js";
+import { isWithdrawn, refreshDocument } from "./archive.js";
 import type { Candidate, Context } from "./context.js";
 import { type Decisions, decide, decideTypeFields } from "./decide.js";
 import {
@@ -224,7 +224,7 @@ export async function metadata(base: Context, job: Job) {
   save();
   if (!progress.choicesApplied) {
     const catalog = await ctx.paperless.catalog();
-    if (!progress.decisions && isAutomaticJob(job) && !isAutomatic(ctx)) {
+    if (!progress.decisions && isWithdrawn(ctx, job)) {
       // Turned off since the job was claimed, and nothing has been sent yet.
       ctx.db.prepare("DELETE FROM jobs WHERE id=?").run(job.id);
       return;

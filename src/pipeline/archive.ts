@@ -59,6 +59,14 @@ export function setAutomatic(ctx: Context, on: boolean) {
 /** True for a job nobody asked for by hand. */
 export const isAutomaticJob = ({ idempotency_key }: Job) =>
   idempotency_key.startsWith(NEW) || idempotency_key.startsWith(TAGGED);
+/** True for a job meta whose document was sent to Mistral since the job exists. */
+const SENT_TO_MISTRAL = `EXISTS (SELECT 1 FROM jobs ocr WHERE ocr.stage='ocr' AND ocr.doc_id=meta.doc_id
+  AND ocr.attempts>0 AND (ocr.state<>'done' OR ocr.updated_at>=meta.created_at))`;
+/** True if the job started by itself, the switch is off by now, and nothing has been sent for it. */
+export const isWithdrawn = (ctx: Context, job: Job) =>
+  isAutomaticJob(job) &&
+  !isAutomatic(ctx) &&
+  !ctx.db.prepare(`SELECT 1 FROM jobs meta WHERE id=? AND ${SENT_TO_MISTRAL}`).get(job.id);
 /** Withdraws what started by itself, as long as nothing has been sent for it. */
 export const withdrawAutomatic = (ctx: Context) => withdraw(ctx, NEW, TAGGED);
 /**
@@ -72,8 +80,7 @@ function withdraw(ctx: Context, ...prefixes: string[]) {
       .prepare(
         `DELETE FROM jobs AS meta WHERE (${byKey})
           AND state IN ('queued','retry_wait') AND response_json IS NULL
-          AND NOT EXISTS (SELECT 1 FROM jobs ocr WHERE ocr.stage='ocr' AND ocr.doc_id=meta.doc_id
-            AND ocr.attempts>0 AND (ocr.state<>'done' OR ocr.updated_at>=meta.created_at))
+          AND NOT ${SENT_TO_MISTRAL}
           RETURNING doc_id`,
       )
       .pluck()
