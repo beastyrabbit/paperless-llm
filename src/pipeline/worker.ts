@@ -2,11 +2,18 @@ import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
 import { HttpError, id, json, NetworkError, now, parseJson } from "../util.js";
 import { serviceTags } from "./apply.js";
-import { BACKFILL, isAutomatic, mayReadMore, NEW, syncArchive, TAGGED } from "./archive.js";
+import {
+  BACKFILL,
+  isAutomatic,
+  mayReadMore,
+  NEW,
+  syncArchive,
+  TAGGED,
+  withdrawAutomatic,
+} from "./archive.js";
 import type { Context } from "./context.js";
 import { metadata, type Progress, UnreadableText } from "./metadata.js";
-import { tendOcrQueue, waitingForText } from "./ocrQueue.js";
-import { ocrState } from "./ocrState.js";
+import { tendOcrQueue } from "./ocrQueue.js";
 
 const MAX_WAIT_MS = 3_600_000;
 /** Unusable answers before a document fails. Unreachable providers do not count. */
@@ -112,14 +119,10 @@ export class Worker {
       )
       .run(json(tagged.map(({ id }) => id)));
     // A workflow in Paperless can set the tag as well, so it counts as starting by itself.
-    const requested = isAutomatic(this.ctx) ? tagged : [];
-    const hasText = (doc: PaperlessDocument) => ocrState(doc.content).state === "ready";
-    for (const doc of requested) if (hasText(doc)) await this.request(doc);
-    await tendOcrQueue(
-      this.ctx,
-      await waitingForText(this.ctx),
-      requested.filter((doc) => !hasText(doc)),
-    );
+    if (isAutomatic(this.ctx)) for (const doc of tagged) await this.request(doc);
+    // A job can have begun just while the switch was turned off.
+    else withdrawAutomatic(this.ctx);
+    await tendOcrQueue(this.ctx);
   }
   private extendLease(job: Job) {
     const { leaseDurationMs } = this.ctx.config.polling;

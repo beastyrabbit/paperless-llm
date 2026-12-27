@@ -9,7 +9,7 @@ import {
   rememberValues,
   serviceTags,
 } from "./apply.js";
-import { refreshDocument } from "./archive.js";
+import { isAutomatic, isAutomaticJob, refreshDocument } from "./archive.js";
 import type { Candidate, Context } from "./context.js";
 import { type Decisions, decide, decideTypeFields } from "./decide.js";
 import {
@@ -121,9 +121,13 @@ async function settle(
         });
   save();
   const [newType] = await toCandidate(ctx, doc, catalog, "document_type", progress.type);
-  const typeId = newType?.value ?? doc.document_type;
+  // Somebody may have set another type while the models were working.
+  const current = await ctx.paperless.getDocument(doc.id);
+  const changed = humanOwned(ctx, current, { field: "document_type" });
+  const typeId = (changed ? undefined : newType?.value) ?? current.document_type;
   const typeName =
-    newType?.checks?.displayValue ?? catalog.document_types.find(({ id }) => id === typeId)?.name;
+    (changed ? undefined : newType?.checks?.displayValue) ??
+    catalog.document_types.find(({ id }) => id === typeId)?.name;
   // Fields that belonged to the former type only are left out.
   const custom = customFields(ctx.config, catalog, typeName as string | undefined);
   const applies = new Set(custom.map(({ name }) => `custom:${name}`));
@@ -219,7 +223,13 @@ export async function metadata(base: Context, job: Job) {
   const save = () => updateJob(ctx.db, job.id, { response_json: json(progress) });
   save();
   if (!progress.choicesApplied) {
-    await choose(ctx, doc, await ctx.paperless.catalog(), progress, save);
+    const catalog = await ctx.paperless.catalog();
+    if (!progress.decisions && isAutomaticJob(job) && !isAutomatic(ctx)) {
+      // Turned off since the job was claimed, and nothing has been sent yet.
+      ctx.db.prepare("DELETE FROM jobs WHERE id=?").run(job.id);
+      return;
+    }
+    await choose(ctx, doc, catalog, progress, save);
     doc = await ctx.paperless.getDocument(job.doc_id);
   }
   // Read again, because the type or the sender may be new.

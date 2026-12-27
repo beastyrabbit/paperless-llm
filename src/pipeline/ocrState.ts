@@ -5,6 +5,9 @@ export type OcrState =
 /** The plugin was told to read documents only when it is asked to, and nobody has asked yet. */
 export const NOT_REQUESTED = "waits for a request";
 
+/** The service has put the old text aside, and Mistral has not been asked yet. */
+export const NOT_READ = "not read yet";
+
 /** Reads the line that ocr-plugin stores as the text of a document Mistral has not read. */
 export function ocrState(content: string): OcrState {
   const text = content.trim();

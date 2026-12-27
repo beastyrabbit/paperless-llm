@@ -2,9 +2,17 @@ import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
 import { id, json, NetworkError, now, parseJson } from "../util.js";
 import { serviceTags } from "./apply.js";
-import { documentsWithSavedText, isAutomatic, isOld, savedText, saveText } from "./archive.js";
+import {
+  documentsWithSavedText,
+  isAutomatic,
+  isAutomaticJob,
+  isOld,
+  NO_TEXT,
+  savedText,
+  saveText,
+} from "./archive.js";
 import type { Context } from "./context.js";
-import { NOT_REQUESTED, ocrState } from "./ocrState.js";
+import { NOT_READ, NOT_REQUESTED, ocrState } from "./ocrState.js";
 
 const HOUR = 3_600_000;
 /** When Mistral was asked for a document and when its text was there, kept with the job. */
@@ -15,8 +23,6 @@ export interface OcrTimes {
 /** Paperless answers at once and reads the document later. */
 const PATIENCE = HOUR / 4;
 const PER_TICK = 20;
-/** The last_error of finished jobs for documents that have nothing to read, for example a photo. */
-const NO_TEXT = "no text";
 const later = (ms: number) => new Date(Date.now() + ms).toISOString();
 const keyOf = (docId: number) => `ocr:${docId}`;
 const jobOf = (ctx: Context, docId: number) =>
@@ -35,9 +41,11 @@ function needsReading(ctx: Context, doc: PaperlessDocument) {
 /** Asks for a new attempt. The plugin only replaces a text that is marked as open. */
 async function readAnew(ctx: Context, doc: PaperlessDocument) {
   if (ocrState(doc.content).state === "ready") saveText(ctx, doc.id, doc.content);
-  await ctx.paperless.setText(doc.id, "[OCR pending: not read yet]");
+  await ctx.paperless.setText(doc.id, `[OCR pending: ${NOT_READ}]`);
   updateJob(ctx.db, enqueue(ctx.db, doc.id, "ocr", keyOf(doc.id), ctx.configHash).id, {
     state: "queued",
+    attempts: 0,
+    response_json: null,
     last_error: null,
   });
 }
@@ -47,13 +55,12 @@ async function readAnew(ctx: Context, doc: PaperlessDocument) {
  */
 export async function hasText(ctx: Context, doc: PaperlessDocument): Promise<boolean> {
   if (ocrState(doc.content).state === "ready" && !needsReading(ctx, doc)) return true;
-  await queue(ctx, doc, true);
+  await queue(ctx, doc);
   return false;
 }
-async function queue(ctx: Context, doc: PaperlessDocument, requested: boolean) {
+async function queue(ctx: Context, doc: PaperlessDocument) {
   const ocr = ocrState(doc.content);
   const givenUp = wasGivenUp(jobOf(ctx, doc.id));
-  if (givenUp && !requested) return;
   if (!doc.content.trim() && !isScan(doc)) return finish(ctx, doc.id, "done", NO_TEXT);
   if (givenUp || ocr.state === "ready") return readAnew(ctx, doc);
   if (ocr.state === "blank") return finish(ctx, doc.id, "done", NO_TEXT);
@@ -95,23 +102,12 @@ async function restoreText(ctx: Context, docId: number) {
   saveText(ctx, docId);
 }
 const ACTIVE = "stage='metadata' AND state IN ('queued','running','retry_wait')";
-/** True if somebody asked for this document, or if it is new and those start by themselves. */
-const isWanted = (ctx: Context, doc: PaperlessDocument) =>
-  (isAutomatic(ctx) && !isOld(ctx, doc)) ||
-  savedText(ctx, doc.id) !== undefined ||
-  ctx.db.prepare(`SELECT 1 FROM jobs WHERE doc_id=? AND ${ACTIVE}`).get(doc.id) !== undefined;
-/** Documents that show the plugin's marker, and those this queue still has open. */
-export async function waitingForText(ctx: Context) {
-  const marked = await ctx.paperless.listDocuments({
-    content__istartswith: "[OCR ",
-    truncate_content: "true",
-  });
-  const open = ctx.db
-    .prepare("SELECT doc_id FROM jobs WHERE stage='ocr' AND state<>'done' LIMIT 1000")
-    .all() as { doc_id: number }[];
-  const known = new Set(marked.map(({ id }) => id));
-  const others = open.map(({ doc_id }) => doc_id).filter((id) => !known.has(id));
-  return [...marked, ...(await ctx.paperless.listByIds(others))];
+/** Whether Mistral may be asked now. The switch may have been turned off since the job began. */
+function mayAsk(ctx: Context, ocr: Job) {
+  const job = ctx.db
+    .prepare(`SELECT * FROM jobs WHERE doc_id=? AND ${ACTIVE} ORDER BY rowid DESC LIMIT 1`)
+    .get(ocr.doc_id) as Job | undefined;
+  return job !== undefined && (ocr.attempts > 0 || isAutomatic(ctx) || !isAutomaticJob(job));
 }
 /** Schedules the next attempt for a document without text. */
 function scheduleNext(ctx: Context, docId: number, reason: string) {
@@ -122,8 +118,9 @@ function scheduleNext(ctx: Context, docId: number, reason: string) {
   const isOpen = known !== undefined && known.state !== "done";
   const started = isOpen ? known.next_attempt_at : null;
   // Nothing has been tried yet, so there is nothing to wait for.
-  const first = reason === NOT_REQUESTED && !isOpen;
+  const first = !isOpen && [NOT_READ, NOT_REQUESTED].includes(reason);
   updateJob(ctx.db, enqueue(ctx.db, docId, "ocr", keyOf(docId), ctx.configHash).id, {
+    ...(!isOpen && { attempts: 0, response_json: null }),
     state: first ? "queued" : "retry_wait",
     last_error: first ? null : reason,
     lease_expires_at: null,
@@ -165,29 +162,12 @@ async function reprocess(ctx: Context, job: Job) {
 }
 const isDue = ({ state, next_attempt_at }: Job) =>
   state === "queued" || (state === "retry_wait" && (next_attempt_at ?? "") <= now());
-/** A document that is not listed may be in the trash. Its job ends when the archive is synced. */
-function setAside(ctx: Context, job: Job) {
-  if (job.state === "running" && (job.lease_expires_at ?? "") <= now())
-    updateJob(ctx.db, job.id, { state: "retry_wait", lease_expires_at: null });
-}
 /**
  * Keeps documents without text in the queue until Mistral has read them. The plugin in Paperless
- * reads and accounts for them. This only asks again, once an hour, for as long as it takes.
+ * reads and accounts for them. This only asks again, once an hour, for as long as it takes. Only
+ * the metadata job of a document puts it into the queue, so there is always one that waits for it.
  */
-export async function tendOcrQueue(
-  ctx: Context,
-  marked: PaperlessDocument[],
-  requested: PaperlessDocument[],
-) {
-  const seen = new Map([...marked, ...requested].map((doc) => [doc.id, doc]));
-  const asked = new Set(requested.map((doc) => doc.id));
-  // Asked again each time, because the switch can be turned off while this runs.
-  const mayStart = (doc: PaperlessDocument) =>
-    isWanted(ctx, doc) || (isAutomatic(ctx) && asked.has(doc.id));
-  const lacksText = (docId: number) => {
-    const doc = seen.get(docId);
-    return doc !== undefined && ocrState(doc.content).state !== "ready" ? doc : undefined;
-  };
+export async function tendOcrQueue(ctx: Context) {
   const guarded = async (action: () => Promise<void>) => {
     try {
       await action();
@@ -199,21 +179,25 @@ export async function tendOcrQueue(
   };
   for (const docId of documentsWithSavedText(ctx))
     if (wasGivenUp(jobOf(ctx, docId))) await guarded(() => restoreText(ctx, docId));
-  for (const { id: docId } of seen.values()) {
-    const doc = lacksText(docId);
-    if (doc && mayStart(doc)) await guarded(() => queue(ctx, doc, asked.has(docId)));
-  }
   const jobs = ctx.db
     .prepare("SELECT * FROM jobs WHERE stage='ocr' AND state<>'done' ORDER BY next_attempt_at")
     .all() as Job[];
-  for (const job of jobs) {
-    if (!seen.has(job.doc_id)) setAside(ctx, job);
-    else if (!lacksText(job.doc_id)) release(ctx, job);
+  const documents = await ctx.paperless.listByIds(jobs.map(({ doc_id }) => doc_id));
+  const unread = new Set<number>();
+  for (const doc of documents) {
+    const job = jobs.find(({ doc_id }) => doc_id === doc.id);
+    if (job && ocrState(doc.content).state === "ready") release(ctx, job);
+    else {
+      unread.add(doc.id);
+      await guarded(() => queue(ctx, doc));
+    }
   }
-  const due = jobs.filter((job) => lacksText(job.doc_id) && isDue(job));
-  for (const { id: jobId, doc_id } of due.slice(0, PER_TICK)) {
-    const doc = lacksText(doc_id);
+  let asked = 0;
+  for (const { id: jobId, doc_id } of jobs) {
     const job = getJob(ctx.db, jobId);
-    if (doc && job && isDue(job) && mayStart(doc)) await reprocess(ctx, job);
+    if (asked >= PER_TICK) break;
+    if (!job || !unread.has(doc_id) || !isDue(job) || !mayAsk(ctx, job)) continue;
+    asked++;
+    await reprocess(ctx, job);
   }
 }

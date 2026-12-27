@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Change, enqueue, getJob, type Job, updateJob } from "../src/db/store.js";
-import { startBackfill } from "../src/pipeline/archive.js";
+import { processOne, startBackfill, stopBackfill } from "../src/pipeline/archive.js";
 import { NONE } from "../src/pipeline/decide.js";
 import { claim, recoverLeases, retryJob, Worker } from "../src/pipeline/worker.js";
 import type { DecisionQuestion } from "../src/providers/decisions.js";
@@ -441,6 +441,44 @@ describe("old documents", () => {
     fixture.trash.clear();
     await look();
     expect(saved()).toEqual([]);
+  });
+  it("are filled as well when they come back from the trash and are started again", async () => {
+    setup();
+    fixture.docs.set(1, old(1));
+    fixture.docs.set(2, old(2));
+    await worker.tick();
+    startBackfill(fixture.ctx, 2);
+    await worker.tick();
+    const trashed = doc();
+    fixture.trash.set(1, trashed);
+    fixture.docs.delete(1);
+    fixture.db.prepare("DELETE FROM service_state WHERE key='archive_synced'").run();
+    await worker.tick();
+    fixture.docs.set(1, trashed);
+    fixture.trash.clear();
+    fixture.db.prepare("DELETE FROM service_state WHERE key='archive_synced'").run();
+    await worker.tick();
+    const before = reprocessed().filter((id) => id === 1).length;
+    expect(processOne(fixture.ctx, 1)).toBe(true);
+    await worker.tick();
+    await worker.tick();
+    expect(reprocessed().filter((id) => id === 1).length).toBe(before + 1);
+    read(1);
+    await worker.tick();
+    expect(jobs().filter(({ doc_id }) => doc_id === 1)).toMatchObject([{ state: "done" }]);
+    expect(doc().document_type).toBe(2);
+  });
+  it("get their text back when a batch is stopped before Mistral was asked", async () => {
+    setup();
+    fixture.docs.set(1, old(1));
+    await worker.tick();
+    startBackfill(fixture.ctx, 1);
+    await worker.tick();
+    stopBackfill(fixture.ctx);
+    await worker.tick();
+    expect(doc().content).toBe("Alter Text");
+    expect(jobs()).toEqual([]);
+    expect(reprocessed()).toEqual([]);
   });
   it("keep a value somebody changes while they wait for Mistral", async () => {
     setup();

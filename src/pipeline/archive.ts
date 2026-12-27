@@ -7,6 +7,8 @@ import type { Context } from "./context.js";
 export const BACKFILL = "backfill:";
 /** Prefix of the job keys for documents that started by themselves. */
 export const NEW = "new:";
+/** The last_error of finished OCR jobs whose document still has no text from Mistral. */
+export const NO_TEXT = "no text";
 /** Prefix of the job keys for documents that carry the request tag. */
 export const TAGGED = "metadata:";
 /** Old documents lose their text until Mistral has read them, so only a few wait at a time. */
@@ -52,31 +54,35 @@ export function setAutomatic(ctx: Context, on: boolean) {
   write(ctx, "automatic", on ? "on" : "off");
   // The next look at the archive starts what has arrived in the meantime.
   if (on) ctx.db.prepare("DELETE FROM service_state WHERE key='archive_synced'").run();
-  else withdraw(ctx, NEW, TAGGED);
+  else withdrawAutomatic(ctx);
 }
+/** True for a job nobody asked for by hand. */
+export const isAutomaticJob = ({ idempotency_key }: Job) =>
+  idempotency_key.startsWith(NEW) || idempotency_key.startsWith(TAGGED);
+/** Withdraws what started by itself, as long as nothing has been sent for it. */
+export const withdrawAutomatic = (ctx: Context) => withdraw(ctx, NEW, TAGGED);
 /**
- * Withdraws documents that nothing has been sent for. What Mistral is reading or has just read is
- * finished, and so is a document whose old text is put aside, because it gets that text back.
+ * Withdraws jobs nothing has been sent for. Everything else is finished. A document whose old text
+ * is put aside already gets it back from the queue, like one Mistral found no text in.
  */
 function withdraw(ctx: Context, ...prefixes: string[]) {
-  const setAside = "'text:'||doc_id IN (SELECT key FROM service_state)";
   const byKey = prefixes.map((prefix) => `idempotency_key LIKE '${prefix}%'`).join(" OR ");
   return ctx.db.transaction(() => {
-    const { changes } = ctx.db
+    const documents = ctx.db
       .prepare(
         `DELETE FROM jobs AS meta WHERE (${byKey})
-          AND state IN ('queued','retry_wait') AND response_json IS NULL AND NOT ${setAside}
+          AND state IN ('queued','retry_wait') AND response_json IS NULL
           AND NOT EXISTS (SELECT 1 FROM jobs ocr WHERE ocr.stage='ocr' AND ocr.doc_id=meta.doc_id
-            AND (ocr.state='running' OR ocr.state='done' AND ocr.updated_at>meta.created_at))`,
+            AND ocr.attempts>0 AND (ocr.state<>'done' OR ocr.updated_at>=meta.created_at))
+          RETURNING doc_id`,
       )
-      .run();
-    ctx.db
-      .prepare(
-        `DELETE FROM jobs WHERE stage='ocr' AND state IN ('queued','retry_wait') AND NOT ${setAside}
-          AND doc_id NOT IN (SELECT doc_id FROM jobs WHERE stage='metadata' AND state IN ('queued','running','retry_wait'))`,
-      )
-      .run();
-    return changes;
+      .pluck()
+      .all() as number[];
+    const unread = ctx.db.prepare(
+      "UPDATE jobs SET state='done',last_error=?,next_attempt_at=NULL WHERE stage='ocr' AND state<>'done' AND doc_id=?",
+    );
+    for (const docId of documents) unread.run(NO_TEXT, docId);
+    return documents.length;
   })();
 }
 /** Documents that arrived while new ones did not start by themselves. */

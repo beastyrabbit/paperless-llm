@@ -167,7 +167,7 @@ export function finishedToday(ctx: Context) {
       "SELECT max(updated_at) FROM jobs WHERE stage='metadata' AND state='done' AND updated_at>=? GROUP BY doc_id",
     )
     .pluck()
-    .all(new Date(Date.now() - 86_400_000).toISOString()) as string[];
+    .all(new Date(Date.now() - 26 * 3_600_000).toISOString()) as string[];
   return recent.filter(isToday).length;
 }
 /** The reason most documents wait for. */

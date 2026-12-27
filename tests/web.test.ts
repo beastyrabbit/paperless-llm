@@ -205,41 +205,59 @@ describe("the automatic switch", () => {
     expect(jobs()).toEqual([]);
     expect((await post("/automatik", { an: "vielleicht" })).status).toBe(400);
   });
-  it("stops asking Mistral for what started by itself, but not for what was picked", async () => {
-    start();
-    for (const id of [1, 2])
-      fixture.docs.set(id, document(id, { content: "[OCR pending: HTTP 503]", tags: [99] }));
-    fixture.docs.set(3, document(3, { tags: [10] }));
-    const worker = new Worker(fixture.ctx);
-    await worker.discover();
-    await worker.discover();
-    expect(jobs("ocr").map(({ doc_id }) => doc_id)).toEqual([1, 2]);
-    await post("/automatik", { an: "nein" });
-    expect([...jobs(), ...jobs("ocr")]).toEqual([]);
-    await post("/dokumente/2/bearbeiten");
-    await worker.tick();
-    expect(jobs("ocr").map(({ doc_id }) => doc_id)).toEqual([2]);
-  });
-  it("asks for nothing more once it is turned off in the middle of a round", async () => {
+  it("asks Mistral for nothing more once it is turned off, and finishes what was sent", async () => {
     start();
     fixture.docs.clear();
     for (const id of [1, 2, 3])
       fixture.docs.set(id, document(id, { content: `[OCR pending: ${NOT_REQUESTED}]`, tags: [] }));
-    let asked = 0;
-    fixture.fail = (url) => {
-      if (url.pathname.endsWith("/reprocess/") && ++asked === 1) setAutomatic(fixture.ctx, false);
-      return undefined;
+    const asked: number[] = [];
+    fixture.fail = (url, init) => {
+      if (!url.pathname.endsWith("/reprocess/")) return;
+      asked.push(JSON.parse(String(init.body)).documents[0]);
+      setAutomatic(fixture.ctx, false);
     };
     const worker = new Worker(fixture.ctx);
-    await worker.discover();
-    await worker.discover();
-    expect(asked).toBe(1);
-    // The one Mistral is reading by now is finished.
-    const reading = jobs("ocr").map(({ doc_id }) => doc_id);
-    expect(reading).toHaveLength(1);
-    doc(reading[0]).content = document().content;
+    for (let tick = 0; tick < 3; tick++) await worker.tick();
+    expect(asked).toHaveLength(1);
+    expect(jobs()).toMatchObject([{ doc_id: asked[0], state: "retry_wait" }]);
+    // Mistral did not answer in time. It has been asked, so it is asked again.
+    const [ocr] = jobs("ocr").filter(({ state }) => state === "running");
+    updateJob(fixture.db, ocr?.id ?? "", { state: "retry_wait", next_attempt_at: "2026-01-01" });
+    await post("/automatik", { an: "nein" });
     await worker.tick();
-    expect(jobs()).toMatchObject([{ doc_id: reading[0], state: "done" }]);
+    expect(asked).toEqual([asked[0], asked[0]]);
+    doc(asked[0]).content = document().content;
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ doc_id: asked[0], state: "done" }]);
+    // The others are not lost.
+    fixture.fail = undefined;
+    await post("/automatik", { an: "ja" });
+    await worker.tick();
+    await worker.tick();
+    expect(jobs("ocr").filter(({ state }) => state === "running")).toHaveLength(2);
+  });
+  it("gives an old text back when nothing was sent before it was turned off", async () => {
+    start();
+    const values = { content: "Alter Text", tags: [10], added: "2025-01-01T00:00:00Z" };
+    fixture.docs.set(1, document(1, values));
+    const worker = new Worker(fixture.ctx);
+    await worker.tick();
+    expect(doc().content).toContain("not read yet");
+    await post("/automatik", { an: "nein" });
+    await worker.tick();
+    expect(doc().content).toBe("Alter Text");
+    expect(jobs()).toEqual([]);
+    expect(fixture.calls.some(({ url }) => url.pathname.endsWith("/reprocess/"))).toBe(false);
+  });
+  it("sends nothing when it is turned off just after a job was claimed", async () => {
+    start();
+    fixture.fail = (url) => {
+      if (url.pathname === "/api/documents/1/") setAutomatic(fixture.ctx, false);
+      return undefined;
+    };
+    await new Worker(fixture.ctx).tick();
+    expect(jobs()).toEqual([]);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(0);
   });
   it("leaves old documents alone, and keeps what a person has asked for again", async () => {
     start();
