@@ -7,6 +7,8 @@ import type { Context } from "./context.js";
 export const BACKFILL = "backfill:";
 /** Prefix of the job keys for documents that started by themselves. */
 const NEW = "new:";
+/** Prefix of the job keys for documents that carry the request tag. */
+export const TAGGED = "metadata:";
 /** Old documents lose their text until Mistral has read them, so only a few wait at a time. */
 const READ_AT_ONCE = 10;
 const SYNC_EVERY_MS = 300_000;
@@ -43,12 +45,28 @@ export function setAutomatic(ctx: Context, on: boolean) {
   write(ctx, "automatic", on ? "on" : "off");
   // The next look at the archive starts what has arrived in the meantime.
   if (on) ctx.db.prepare("DELETE FROM service_state WHERE key='archive_synced'").run();
-  else
+  else takeBackAutomatic(ctx);
+}
+/**
+ * Forgets what started by itself and has not reached the first model yet. A document whose old text
+ * is put aside stays in the queue, because it gets that text back at the end.
+ */
+function takeBackAutomatic(ctx: Context) {
+  const setAside = "'text:'||doc_id IN (SELECT key FROM service_state)";
+  ctx.db.transaction(() => {
     ctx.db
       .prepare(
-        `DELETE FROM jobs WHERE idempotency_key LIKE '${NEW}%' AND state='queued' AND attempts=0`,
+        `DELETE FROM jobs WHERE (idempotency_key LIKE '${NEW}%' OR idempotency_key LIKE '${TAGGED}%')
+          AND state IN ('queued','retry_wait') AND response_json IS NULL AND NOT ${setAside}`,
       )
       .run();
+    ctx.db
+      .prepare(
+        `DELETE FROM jobs WHERE stage='ocr' AND state<>'done' AND NOT ${setAside} AND doc_id NOT IN
+          (SELECT doc_id FROM jobs WHERE stage='metadata' AND state IN ('queued','running','retry_wait'))`,
+      )
+      .run();
+  })();
 }
 /** Documents that arrived while new ones did not start by themselves. */
 export const countHeldBack = (ctx: Context) =>

@@ -2,7 +2,7 @@ import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
 import { HttpError, id, json, NetworkError, now } from "../util.js";
 import { serviceTags } from "./apply.js";
-import { BACKFILL, isAutomatic, mayReadMore, syncArchive } from "./archive.js";
+import { BACKFILL, isAutomatic, mayReadMore, syncArchive, TAGGED } from "./archive.js";
 import type { Context } from "./context.js";
 import { metadata, UnreadableText } from "./metadata.js";
 import { tendOcrQueue, waitingForText } from "./ocrQueue.js";
@@ -84,7 +84,7 @@ export class Worker {
       )
       .get(doc.id);
     if (active) return;
-    enqueue(this.ctx.db, doc.id, "metadata", `metadata:${doc.id}:${id()}`, this.ctx.configHash);
+    enqueue(this.ctx.db, doc.id, "metadata", `${TAGGED}${doc.id}:${id()}`, this.ctx.configHash);
   }
   async discover() {
     await syncArchive(this.ctx);

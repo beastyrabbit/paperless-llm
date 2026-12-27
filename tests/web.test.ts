@@ -205,6 +205,21 @@ describe("the automatic switch", () => {
     expect(jobs()).toEqual([]);
     expect((await post("/automatik", { an: "vielleicht" })).status).toBe(400);
   });
+  it("stops asking Mistral for what started by itself, but not for what was picked", async () => {
+    start();
+    for (const id of [1, 2])
+      fixture.docs.set(id, document(id, { content: "[OCR pending: HTTP 503]", tags: [99] }));
+    fixture.docs.set(3, document(3, { tags: [10] }));
+    const worker = new Worker(fixture.ctx);
+    await worker.discover();
+    await worker.discover();
+    expect(jobs("ocr").map(({ doc_id }) => doc_id)).toEqual([1, 2]);
+    await post("/automatik", { an: "nein" });
+    expect([...jobs(), ...jobs("ocr")]).toEqual([]);
+    await post("/dokumente/2/bearbeiten");
+    await worker.tick();
+    expect(jobs("ocr").map(({ doc_id }) => doc_id)).toEqual([2]);
+  });
   it("is off in a new installation", () => {
     start();
     fixture.db.prepare("DELETE FROM service_state WHERE key='automatic'").run();
