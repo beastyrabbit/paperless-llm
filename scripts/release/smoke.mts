@@ -123,12 +123,12 @@ export async function pollDeployment({
   }
 
   async function checkPage() {
-    const page = await get("/verlauf");
+    const page = await get("/ablauf");
     const html = await page.text();
     if (!page.headers.get("content-type")?.includes("text/html") || !/<html[\s>]/i.test(html)) {
-      throw new Error("Deployed /verlauf did not return an HTML page.");
+      throw new Error("Deployed /ablauf did not return an HTML page.");
     }
-    log("Deployed /verlauf page passed.");
+    log("Deployed /ablauf page passed.");
   }
 
   await waitForService();
@@ -157,7 +157,7 @@ async function main() {
   });
   const message =
     result === "deployed"
-      ? "Flux deployment verified: both image versions and revisions match; /verlauf passed."
+      ? "Flux deployment verified: both image versions and revisions match; /ablauf passed."
       : "Superseded: a newer version is already serving. This release was not verified as deployed.";
   console.log(message);
   if (process.env.GITHUB_STEP_SUMMARY)

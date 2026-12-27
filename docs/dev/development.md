@@ -5,7 +5,7 @@
 documents for the pages, and numbered transactional SQL migrations.
 SQLite uses WAL, FULL synchronous writes, and foreign-key enforcement.
 
-`src/paperless` implements the 3.5.1 document API, delta tag mutations, catalogs,
+`src/paperless` implements the 3.6.3 document API, delta tag mutations, catalogs,
 reprocessing and task polling. `src/providers` has isolated decision and OpenAI-compatible
 clients. The language model answers through `response_format: json_schema` with
 `strict: true`. Only the search for the sender uses tools, in a small loop in `llm.ts`.
@@ -25,6 +25,9 @@ which can contain document text.
 | `archive.ts` | Where each document stands, new and old documents |
 | `worker.ts` | Transactional claims, lease heartbeats and backoff |
 
+Steps note their start, end and results in `response_json` of the job, which is what the
+document page shows. New documents only start while `isAutomatic` in `archive.ts` is true.
+
 The markers in `ocrState.ts` are a contract with `ocr-plugin/src/paperless_ocr_mistral/state.py`.
 Change both together.
 
@@ -34,8 +37,8 @@ writes go through `PaperlessClient.exclusive`, because custom fields are replace
 a whole list.
 
 `src/web` renders Hono JSX on the server. Forms are ordinary POSTs that redirect;
-only the overview refreshes itself with htmx. `text.ts` holds the German wording,
-`model.ts` collects the data for a page, `guard.ts` checks requests: every
+pages refresh their `#live` part with htmx while something runs. `text.ts` holds the German
+wording, `model.ts` collects the data for a page and knows the five steps, `guard.ts` checks requests: every
 non-`/health` request needs an allowed `Host` (loopback only when
 `server.allowedHosts` is empty), and every POST a matching Origin or Referer. No
 secret values appear in the settings page. Views have no provider or database side
@@ -56,7 +59,7 @@ every page and static asset through loopback HTTP, and verifies graceful SIGTERM
 
 Provider contracts:
 
-- Paperless 3.5.1 source: https://github.com/paperless-ngx/paperless-ngx/tree/v3.5.1/src/documents
+- Paperless 3.6.3 source: https://github.com/paperless-ngx/paperless-ngx/tree/v3.6.3/src/documents
 - Decisions API: https://openrouter.ai/docs/guides/features/decisions
 - Limits of Gemini Decision: https://aistudio.google.com/docs/decisions
 

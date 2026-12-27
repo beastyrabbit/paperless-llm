@@ -197,8 +197,9 @@ describe("link schedule", () => {
     const failed = runs()[0];
     if (!failed) throw new Error("fixture");
     expect(failed.last_error).toBe("Custom field not found: related");
+    fixture.ctx.config.documentLinks.enabled = true;
     const app = createApp(fixture.ctx);
-    expect(await (await app.request("/verlauf")).text()).toContain(
+    expect(await (await app.request("/einstellungen")).text()).toContain(
       "Custom field not found: related",
     );
     await app.request("/verknuepfung/lauf", {

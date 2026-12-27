@@ -1,6 +1,6 @@
 import { getJob, type Job, updateJob } from "../db/store.js";
 import type { Catalog, PaperlessDocument } from "../paperless/client.js";
-import { empty, equal, json, parseJson, sha256 } from "../util.js";
+import { empty, equal, json, now, parseJson, sha256 } from "../util.js";
 import {
   applyCandidates,
   fieldValue,
@@ -24,10 +24,17 @@ import { customFields } from "./fields.js";
 import { type Checked, check, gate } from "./gate.js";
 import { hasText } from "./ocrQueue.js";
 
+/** Characters of the text that are kept for the document page. */
+const TEXT_START = 700;
+/** The steps after the text, in their order. */
+export type Step = "choice" | "entities" | "fields" | "write";
 /** Finished steps. A retry continues after the last one and pays for nothing twice. */
-interface Progress {
+export interface Progress {
   /** Text and configuration the steps are based on. */
   basis?: string;
+  /** What the document page shows of the text. */
+  text?: { start: string; characters: number; pages?: number };
+  times?: Partial<Record<Step, { start: string; end?: string }>>;
   decisions?: Decisions;
   type?: Choice;
   senderSearch?: SenderAnswer;
@@ -39,8 +46,23 @@ interface Progress {
     choices?: Candidate[];
     extraction?: Extraction;
     checked?: Checked[];
+    /** Fields the stronger model had to decide about. */
+    doubted?: string[];
     corrected?: Checked[];
   };
+}
+/** Notes when a step starts and ends, so that the pages can show the running one. */
+async function during<T>(progress: Progress, save: () => void, step: Step, work: () => Promise<T>) {
+  progress.times ??= {};
+  // A retry goes through finished steps without doing anything.
+  if (progress.times[step]?.end) return work();
+  const time: { start: string; end?: string } = { start: now() };
+  progress.times[step] = time;
+  save();
+  const result = await work();
+  time.end = now();
+  save();
+  return result;
 }
 export class UnreadableText extends Error {
   constructor() {
@@ -66,10 +88,24 @@ async function choose(
   progress: Progress,
   save: () => void,
 ) {
-  progress.decisions ??= await decide(ctx, doc, catalog);
-  save();
-  const { readable, fields, type } = progress.decisions;
-  if (!readable) throw new UnreadableText();
+  const decisions = await during(progress, save, "choice", async () => {
+    progress.decisions ??= await decide(ctx, doc, catalog);
+    save();
+    if (!progress.decisions.readable) throw new UnreadableText();
+    return progress.decisions;
+  });
+  await during(progress, save, "entities", () =>
+    settle(ctx, doc, catalog, progress, decisions, save),
+  );
+}
+async function settle(
+  ctx: Context,
+  doc: PaperlessDocument,
+  catalog: Catalog,
+  progress: Progress,
+  { fields, type }: Decisions,
+  save: () => void,
+) {
   const settled = (field: string) => humanOwned(ctx, doc, { field });
   if (progress.type === undefined)
     progress.type =
@@ -120,35 +156,38 @@ async function read(
   ctx: Context,
   doc: PaperlessDocument,
   catalog: Catalog,
+  { type, correspondent }: { type?: string; correspondent?: string },
   progress: Progress,
   save: () => void,
-) {
-  const type = catalog.document_types.find(({ id }) => id === doc.document_type)?.name;
-  const correspondent = catalog.correspondents.find(({ id }) => id === doc.correspondent)?.name;
+): Promise<Candidate[]> {
   const typed = progress.typed?.type === type && progress.typed ? progress.typed : { type };
   progress.typed = typed;
   // Fields limited to this type could not be asked about before the type was known.
   if (type && type !== progress.decisions?.askedFor)
     typed.choices ??= await decideTypeFields(ctx, doc, catalog, type);
   save();
-  typed.extraction ??= await extract(ctx, doc, catalog, { type, correspondent });
+  typed.extraction ??= await extract(ctx, doc, catalog, {
+    type,
+    correspondent,
+  });
+  const { extraction } = typed;
   save();
-  typed.checked ??= await gate(ctx, doc, typed.extraction.readings);
+  typed.checked ??= await gate(ctx, doc, extraction.readings);
+  const { checked } = typed;
   save();
-  const doubts = doubtful(ctx, doc, typed.extraction, typed.checked);
+  const doubts = doubtful(ctx, doc, extraction, checked);
+  typed.doubted = doubts.map(({ reading }) => reading.field.field);
   typed.corrected ??= (await readAgain(ctx, doc, doubts))
     .filter(({ value }) => value !== null && value !== "")
     .map((reading) => check(doc, reading));
   save();
-  const doubted = new Set(doubts.map(({ reading }) => reading.field.field));
-  const title = typed.extraction.title?.trim().slice(0, 128);
-  await applyCandidates(ctx, doc.id, [
+  const title = extraction.title?.trim().slice(0, 128);
+  return [
     ...(typed.choices ?? []),
-    ...typed.checked.filter(({ field, passed }) => passed && !doubted.has(field)),
+    ...checked.filter(({ field, passed }) => passed && !typed.doubted?.includes(field)),
     ...typed.corrected.filter(({ passed }) => passed),
     ...(title ? [{ field: "title", value: title }] : []),
-  ]);
-  refreshDocument(ctx, await ctx.paperless.getDocument(doc.id), type, correspondent);
+  ];
 }
 
 export async function metadata(base: Context, job: Job) {
@@ -169,8 +208,14 @@ export async function metadata(base: Context, job: Job) {
   }
   const basis = sha256(`${ctx.configHash}\n${doc.content}`);
   const saved = parseJson<Progress>(getJob(ctx.db, job.id)?.response_json ?? null, {});
-  const progress = saved.basis === basis ? saved : { basis };
+  const progress: Progress = saved.basis === basis ? saved : { basis };
+  progress.text = {
+    start: doc.content.trim().slice(0, TEXT_START),
+    characters: doc.content.length,
+    pages: doc.page_count ?? undefined,
+  };
   const save = () => updateJob(ctx.db, job.id, { response_json: json(progress) });
+  save();
   if (!progress.choicesApplied) {
     const catalog = await ctx.paperless.catalog();
     rememberValues(ctx, doc, catalog);
@@ -178,7 +223,14 @@ export async function metadata(base: Context, job: Job) {
     doc = await ctx.paperless.getDocument(job.doc_id);
   }
   // Read again, because the type or the sender may be new.
-  await read(ctx, doc, await ctx.paperless.catalog(), progress, save);
+  const catalog = await ctx.paperless.catalog();
+  const type = catalog.document_types.find(({ id }) => id === doc.document_type)?.name;
+  const correspondent = catalog.correspondents.find(({ id }) => id === doc.correspondent)?.name;
+  const values = await during(progress, save, "fields", () =>
+    read(ctx, doc, catalog, { type, correspondent }, progress, save),
+  );
+  await during(progress, save, "write", () => applyCandidates(ctx, doc.id, values));
+  refreshDocument(ctx, await ctx.paperless.getDocument(doc.id), type, correspondent);
   await serviceTags(ctx, doc.id, "clean");
   finish("done");
 }

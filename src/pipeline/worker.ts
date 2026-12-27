@@ -2,7 +2,7 @@ import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
 import { HttpError, id, json, NetworkError, now } from "../util.js";
 import { serviceTags } from "./apply.js";
-import { BACKFILL, mayReadMore, syncArchive } from "./archive.js";
+import { BACKFILL, isAutomatic, mayReadMore, syncArchive } from "./archive.js";
 import type { Context } from "./context.js";
 import { metadata, UnreadableText } from "./metadata.js";
 import { tendOcrQueue, waitingForText } from "./ocrQueue.js";
@@ -90,13 +90,15 @@ export class Worker {
     await syncArchive(this.ctx);
     const tags = await this.ctx.paperless.listEntities("tag");
     const tag = tags.find(({ name }) => name === this.ctx.config.tags.requested);
-    const requested = tag ? await this.ctx.paperless.listDocuments({ tags__id__all: tag.id }) : [];
+    const tagged = tag ? await this.ctx.paperless.listDocuments({ tags__id__all: tag.id }) : [];
     // Where the tag is gone by now, the next one is a new request.
     this.ctx.db
       .prepare(
         "UPDATE jobs SET tag_left=0 WHERE tag_left=1 AND doc_id NOT IN (SELECT value FROM json_each(?))",
       )
-      .run(json(requested.map(({ id }) => id)));
+      .run(json(tagged.map(({ id }) => id)));
+    // A workflow in Paperless can set the tag as well, so it counts as starting by itself.
+    const requested = isAutomatic(this.ctx) ? tagged : [];
     const hasText = (doc: PaperlessDocument) => ocrState(doc.content).state === "ready";
     for (const doc of requested) if (hasText(doc)) await this.request(doc);
     await tendOcrQueue(

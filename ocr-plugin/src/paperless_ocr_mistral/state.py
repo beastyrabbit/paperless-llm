@@ -16,6 +16,9 @@ BLOCKED = "blocked"
 #: Mistral has read the document and found no text.
 BLANK = "blank"
 
+#: The reason for PENDING if documents are only read on request. paperless-llm knows this text.
+NOT_REQUESTED = "waits for a request"
+
 _MARKER = re.compile(r"\[OCR (?:pending|blocked|blank)(?:: [^\n]*)?\]")
 
 

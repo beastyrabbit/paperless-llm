@@ -1,6 +1,6 @@
 # Paperless Local LLM
 
-Metadata processing for Paperless-ngx 3.5.1. One Node process serves the web
+Metadata processing for Paperless-ngx 3.6.3. One Node process serves the web
 UI, runs the polling worker, and journals work in SQLite.
 
 It fills the title, date, correspondent, document type, storage path, tags and
@@ -37,14 +37,17 @@ pnpm dev
 
 The application listens on port 3765. Its interface is German:
 
-- `/` shows where all documents of the archive stand.
-- `/verlauf` shows every document with its steps, errors and written values, and what
-  was there before.
-- `/einstellungen` shows the configuration and starts old documents.
+- `/` shows the workflow as a line with five stops and how many documents wait, are being
+  processed, are stuck or are finished. It also starts documents.
+- `/ablauf` shows where every single document is right now, and why it waits.
+- `/dokumente/<number>` lists what each step found in one document, what was written, and
+  what was there before.
+- `/einstellungen` shows the configuration.
 
-New documents are processed without a tag. Old ones wait until you start them under
-`/einstellungen`: try single documents first, then release all. Mistral reads each old
-document again before its fields are filled.
+After the installation nothing starts by itself. Start single documents by their number,
+look at the results, and then turn on the automatic mode on the first page. From then on
+new documents are processed as they arrive. Old ones wait until you start them. Mistral
+reads each old document again before its fields are filled.
 
 Production deployments should run behind an authenticated reverse proxy. The UI
 has no built-in login. Docker Compose publishes port 3765 on `127.0.0.1` only.

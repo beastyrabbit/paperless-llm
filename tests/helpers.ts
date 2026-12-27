@@ -8,6 +8,7 @@ import {
   PaperlessClient,
   type PaperlessDocument,
 } from "../src/paperless/client.js";
+import { setAutomatic } from "../src/pipeline/archive.js";
 import type { Context } from "../src/pipeline/context.js";
 import { DecisionClient, type DecisionQuestion } from "../src/providers/decisions.js";
 import { LlmClient } from "../src/providers/llm.js";
@@ -284,6 +285,7 @@ export class Fixture {
       llm: new LlmClient(loaded.config.llm, { llmApiKey: "fixture-llm" }, this.request),
     };
     this.newSince("2026-01-01T00:00:00Z");
+    setAutomatic(this.ctx, true);
   }
   /** Documents from before this moment are old, so Mistral has to read them again. */
   newSince(time: string) {

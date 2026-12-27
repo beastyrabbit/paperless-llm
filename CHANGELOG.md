@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `checkModel`: a stronger model that decides about new types and senders, corrections
   and doubtful values.
 - Old documents are read again by Mistral and processed one by one, in groups or all.
+- `PAPERLESS_MISTRAL_ON_REQUEST`: the plugin reads new documents only when asked to.
+- An image of Paperless-ngx with the plugin for every release.
 - `owner.names`, so that the recipient is never taken for the sender.
 - A separate weekly job that fills document-link fields, and the `links` command.
 
@@ -33,11 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The interface is new and German: `/`, `/verlauf`, `/einstellungen`.
+- The interface is new, dark and German. It shows the workflow as a line with five stops,
+  where every document is on it, and what each step found.
+- New documents are processed without a tag, once "Automatik" is turned on. It is off after the
+  installation, so that single documents can be tried first.
 - Gemini Decision 2 replaces Jev. `decision` and `DECISION_API_KEY` replace `jev` and
   `JEV_API_KEY`.
 - Wrong values from before the first run are corrected. Later edits by a person stay.
-- New documents are processed without a tag.
 - Outages of a service never fail a document. It waits until the service is back.
 - 1.0.0 configuration keys for removed features are ignored with a warning for
   one release. See the upgrade notes in `docs/user/operation.md`.

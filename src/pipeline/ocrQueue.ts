@@ -1,12 +1,17 @@
 import { enqueue, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
-import { id, NetworkError, now } from "../util.js";
+import { id, json, NetworkError, now, parseJson } from "../util.js";
 import { serviceTags } from "./apply.js";
-import { isOld, savedText, saveText } from "./archive.js";
+import { isAutomatic, isOld, savedText, saveText } from "./archive.js";
 import type { Context } from "./context.js";
-import { ocrState } from "./ocrState.js";
+import { NOT_REQUESTED, ocrState } from "./ocrState.js";
 
 const HOUR = 3_600_000;
+/** When Mistral was asked for a document and when its text was there, kept with the job. */
+export interface OcrTimes {
+  asked?: string;
+  read?: string;
+}
 /** Paperless answers at once and reads the document later. */
 const PATIENCE = HOUR / 4;
 const PER_TICK = 20;
@@ -79,12 +84,21 @@ async function finish(ctx: Context, docId: number, state: "done" | "failed", rea
     waiting.push(enqueue(ctx.db, docId, "metadata", `text:${id()}`, ctx.configHash).id);
   for (const jobId of waiting) updateJob(ctx.db, jobId, { ...ended, state, last_error: reason });
 }
+/** True if somebody asked for this document, or if documents start by themselves. */
+const isWanted = (ctx: Context, docId: number) =>
+  isAutomatic(ctx) ||
+  ctx.db
+    .prepare(
+      "SELECT 1 FROM jobs WHERE doc_id=? AND stage='metadata' AND state IN ('queued','running','retry_wait')",
+    )
+    .get(docId) !== undefined;
 /** Documents that show the plugin's marker, and those this queue still has open. */
 export async function waitingForText(ctx: Context) {
-  const marked = await ctx.paperless.listDocuments({
+  const found = await ctx.paperless.listDocuments({
     content__istartswith: "[OCR ",
     truncate_content: "true",
   });
+  const marked = found.filter(({ id }) => isWanted(ctx, id));
   const open = ctx.db
     .prepare("SELECT doc_id FROM jobs WHERE stage='ocr' AND state<>'done' LIMIT 1000")
     .all() as { doc_id: number }[];
@@ -98,17 +112,26 @@ function scheduleNext(ctx: Context, docId: number, reason: string) {
   // An attempt is still running, or someone just asked for one.
   if (known?.state === "queued") return;
   if (known?.state === "running" && (known.lease_expires_at ?? "") > now()) return;
-  const started = known && known.state !== "done" ? known.next_attempt_at : null;
+  const isOpen = known !== undefined && known.state !== "done";
+  const started = isOpen ? known.next_attempt_at : null;
+  // Nothing has been tried yet, so there is nothing to wait for.
+  const first = reason === NOT_REQUESTED && !isOpen;
   updateJob(ctx.db, enqueue(ctx.db, docId, "ocr", keyOf(docId), ctx.configHash).id, {
-    state: "retry_wait",
-    last_error: reason,
+    state: first ? "queued" : "retry_wait",
+    last_error: first ? null : reason,
     lease_expires_at: null,
-    next_attempt_at: started ?? later(HOUR),
+    next_attempt_at: first ? null : (started ?? later(HOUR)),
   });
 }
 /** The text has arrived, or the document is gone. Wakes the job that waits for it. */
 function release(ctx: Context, job: Job) {
-  updateJob(ctx.db, job.id, { state: "done", last_error: null, lease_expires_at: null });
+  const times = parseJson<OcrTimes>(job.response_json, {});
+  updateJob(ctx.db, job.id, {
+    state: "done",
+    last_error: null,
+    lease_expires_at: null,
+    response_json: json({ ...times, read: now() }),
+  });
   saveText(ctx, job.doc_id);
   ctx.db
     .prepare(
@@ -120,6 +143,7 @@ async function reprocess(ctx: Context, job: Job) {
   updateJob(ctx.db, job.id, {
     state: "running",
     attempts: job.attempts + 1,
+    response_json: json({ asked: now() } satisfies OcrTimes),
     lease_expires_at: later(PATIENCE),
     next_attempt_at: later(HOUR),
   });

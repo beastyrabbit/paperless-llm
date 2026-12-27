@@ -23,6 +23,8 @@ Project context: https://memex.eland-vega.ts.net/pages/projects/paperless-local-
   failure. A document that cannot be read waits and is tried again.
 - Everything runs without a person. Never add a step that waits for a decision. The
   stronger model decides about new types and senders.
+- New documents start by themselves only after a person has turned on "Automatik" in the
+  interface. Until then nothing may be sent to a provider that nobody asked for.
 - This service performs no OCR itself. It reads the text Paperless stores. `ocr-plugin/` is a
   separate Python package that runs inside Paperless, under GPL-3.0-or-later. Test it
   with `ocr-plugin/run-tests.sh` (needs Docker). Never call Mistral from a test.

@@ -30,6 +30,9 @@ cd ocr-plugin
 docker build --build-arg PAPERLESS_VERSION=3.6.3 -t paperless-ngx-mistral:3.6.3 .
 ```
 
+Releases of paperless-llm publish the same image as
+`ghcr.io/beastyrabbit/paperless-llm:paperless-ngx-<Paperless version>-<release>`.
+
 The build fails if the plugin cannot be loaded by that Paperless version. After
 the start, the log shows `Loaded third-party parser 'Mistral OCR'` as soon as the
 first document is processed.
@@ -47,6 +50,7 @@ Two Paperless settings decide whether Tesseract can ever run:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PAPERLESS_MISTRAL_API_KEY` | none | Documents wait until a key is set. |
+| `PAPERLESS_MISTRAL_ON_REQUEST` | `false` | With `true` a new document is not sent during the import. It waits until paperless-llm, or "Reprocess" in Paperless, asks for it. |
 | `PAPERLESS_MISTRAL_PAGES_PER_DAY` | `500` | Pages per UTC day. `0` sends nothing. |
 | `PAPERLESS_MISTRAL_TIMEOUT` | `300` | Seconds a single network operation may take. |
 | `PAPERLESS_MISTRAL_ENDPOINT` | `https://api.mistral.ai` | For a self-hosted service. |
@@ -61,7 +65,7 @@ and stores one of these lines as its text:
 
 | Text | Meaning |
 | --- | --- |
-| `[OCR pending: reason]` | Mistral is unreachable, the page budget is used up, or a setting is missing. |
+| `[OCR pending: reason]` | Mistral is unreachable, the page budget is used up, a setting is missing, or nobody has asked for the document yet. |
 | `[OCR blocked: reason]` | Another attempt is pointless until someone has a look. |
 | `[OCR blank]` | Mistral has read the document and found no text. |
 

@@ -1,6 +1,6 @@
 import type { Change } from "../db/store.js";
 import type { OpenKind } from "../pipeline/fields.js";
-import { parseJson } from "../util.js";
+import { empty, parseJson } from "../util.js";
 
 const zone = "Europe/Berlin";
 const format = (options: Intl.DateTimeFormatOptions) =>
@@ -14,6 +14,21 @@ export function dateText(value?: string | null, withTime = true) {
   if (!withTime) return day.format(date);
   const today = day.format(new Date()) === day.format(date);
   return `${today ? "heute" : day.format(date)}, ${time.format(date)}`;
+}
+/** 34 s, 4 min 12 s, 2 h 5 min */
+export function durationText(ms: number) {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  const two = (first: number, unit: string, second: number, small: string) =>
+    second ? `${first} ${unit} ${second} ${small}` : `${first} ${unit}`;
+  if (seconds < 60) return `${seconds} s`;
+  if (seconds < 3600) return two(Math.floor(seconds / 60), "min", seconds % 60, "s");
+  return two(Math.floor(seconds / 3600), "h", Math.floor((seconds % 3600) / 60), "min");
+}
+/** "seit 34 s" while it is short, "seit gestern" style dates later. */
+export function sinceText(value?: string) {
+  if (!value) return "";
+  const ms = Date.now() - Date.parse(value);
+  return `seit ${ms < 3_600_000 ? durationText(ms) : dateText(value)}`;
 }
 export const count = (n: number, one: string, many: string) =>
   `${n.toLocaleString("de-DE")} ${n === 1 ? one : many}`;
@@ -48,7 +63,7 @@ export function valueText(value: unknown, field: string, kind?: OpenKind): strin
   return raw;
 }
 
-const percent = (value: number) => `${Math.round(value * 100)} Prozent`;
+export const percent = (value: number) => `${Math.round(value * 100)} %`;
 export const technical = (message: string | null) =>
   message ? `Technische Meldung: ${message}` : "ohne nähere Angabe";
 interface Checks {
@@ -60,23 +75,21 @@ interface Checks {
 const checksOf = (change: Change) => parseJson<Checks>(change.check_results_json, {});
 /** What was written, by its name if it stands for an entry in Paperless. */
 export function newText(change: Change): string {
-  const { displayValue, kind, created } = checksOf(change);
-  const value = parseJson<unknown>(change.proposed_value_json, null);
-  const text = displayValue ?? valueText(value, change.field_name, kind);
-  return created ? `${text} (neu angelegt)` : text;
+  const { displayValue, kind } = checksOf(change);
+  return (
+    displayValue ?? valueText(parseJson(change.proposed_value_json, null), change.field_name, kind)
+  );
 }
-/** What a value is based on. */
-export function sourceText(change: Change): string {
-  if (change.evidence_quote) return `„${change.evidence_quote.replace(/\s+/g, " ").trim()}“`;
-  if (change.confidence !== null) return `Auswahl, ${percent(change.confidence)}`;
-  return "aus dem ganzen Dokument";
-}
-/** What Paperless had before. */
-export function previousText(change: Change): string {
+export const wasCreated = (change: Change) => checksOf(change).created === true;
+/** The passage a value was read from, in one line and without quotation marks. */
+export const quoteText = (quote?: string | null) => quote?.replace(/\s+/g, " ").trim() ?? "";
+/** What Paperless had before, or nothing if the field was empty. */
+export function previousText(change: Change): string | undefined {
   const { previousName, kind } = checksOf(change);
   const original = parseJson<unknown>(change.original_value_json, null);
-  if (original === false) return "nicht gesetzt";
-  return previousName ?? valueText(original, change.field_name, kind);
+  if (previousName) return previousName;
+  if (original === false || empty(original)) return;
+  return valueText(original, change.field_name, kind);
 }
 
 const services: Record<string, string> = {

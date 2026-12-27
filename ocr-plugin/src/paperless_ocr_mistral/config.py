@@ -21,6 +21,7 @@ class Config:
     endpoint: str
     timeout: float
     pages_per_day: int
+    on_request: bool
     ledger: Path
 
 
@@ -31,6 +32,13 @@ def _number(env: Mapping[str, str], name: str, default: int, minimum: int) -> in
     if not raw.isdecimal() or int(raw) < minimum:
         raise ConfigError(f"{PREFIX}{name} must be a whole number of at least {minimum}")
     return int(raw)
+
+
+def _switch(env: Mapping[str, str], name: str) -> bool:
+    raw = env.get(PREFIX + name, "").strip().lower()
+    if raw not in ("", "true", "false"):
+        raise ConfigError(f"{PREFIX}{name} must be true or false")
+    return raw == "true"
 
 
 def ledger_path(env: Mapping[str, str] = os.environ) -> Path:
@@ -53,5 +61,6 @@ def load(env: Mapping[str, str] = os.environ) -> Config:
         endpoint=endpoint.rstrip("/").removesuffix("/v1"),
         timeout=_number(env, "TIMEOUT", 300, 1),
         pages_per_day=_number(env, "PAGES_PER_DAY", 500, 0),
+        on_request=_switch(env, "ON_REQUEST"),
         ledger=ledger_path(env),
     )

@@ -2,6 +2,9 @@ export type OcrState =
   | { state: "ready" }
   | { state: "pending" | "blocked" | "blank"; reason: string };
 
+/** The plugin was told to read documents only when it is asked to, and nobody has asked yet. */
+export const NOT_REQUESTED = "waits for a request";
+
 /** Reads the line that ocr-plugin stores as the text of a document Mistral has not read. */
 export function ocrState(content: string): OcrState {
   const text = content.trim();

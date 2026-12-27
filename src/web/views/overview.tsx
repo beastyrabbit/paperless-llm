@@ -1,255 +1,373 @@
-import type { Config } from "../../config/index.js";
 import type { Batch, Standing } from "../../pipeline/archive.js";
-import type { HistoryRow, LinkRun, Shell } from "../model.js";
-import { count, dateText, explain, technical } from "../text.js";
-import { Alert, Cells, Empty, Facts, Ledger, Part } from "./components.js";
-import { Steps, stepNames } from "./history.js";
+import { type Overview, type Run, type Shell, steps } from "../model.js";
+import { count, dateText, explain, sinceText } from "../text.js";
+import { Action, Icon, Live, Message, PaperlessLink, Sheet } from "./components.js";
 import { Layout } from "./layout.js";
-import { type ServiceState, Services } from "./settings.js";
 
-export interface OverviewData {
-  shell: Shell;
+export interface OverviewProps {
+  data: Overview;
   batch?: Batch;
-  running?: HistoryRow;
-  recent: HistoryRow[];
-  link?: LinkRun;
-  links: Config["documentLinks"];
-  trouble?: { reason: string; since: string; next: string; n: number };
-  services: ServiceState[];
   polling: boolean;
-  today: number;
+  /** Names of the services that do not answer. */
+  down: string[];
+  notice?: string;
 }
-const DAY = 86_400_000;
-const standings: { key: Standing; name: string; fill: string; href: string }[] = [
-  { key: "fertig", name: "Fertig", fill: "done", href: "/verlauf?stand=fertig" },
-  { key: "laeuft", name: "In Arbeit", fill: "work", href: "/verlauf?stand=laeuft" },
-  { key: "text", name: "Wartet auf Text", fill: "ocr", href: "/verlauf?stand=text" },
-  { key: "fehler", name: "Fehlgeschlagen", fill: "fail", href: "/verlauf?stand=fehler" },
-  { key: "offen", name: "Noch nicht bearbeitet", fill: "todo", href: "/verlauf?stand=offen" },
-];
-const notes: Record<Standing, string> = {
-  fertig: "alles Lesbare steht in Paperless",
-  laeuft: "läuft oder ist eingeplant",
-  text: "Mistral hat sie noch nicht gelesen",
-  fehler: "kommt ohne dich nicht weiter",
-  offen: "Altbestand, startest du selbst",
-};
-function Stock({ shell }: { shell: Shell }) {
-  const { counts, total } = shell;
-  const present = standings.filter(({ key }) => counts[key] > 0);
+export const titleOf = ({ doc }: Pick<Run, "doc">) => doc.title || `Nr. ${doc.id}`;
+const label = (run: Run) => `Nr. ${run.doc.id}, ${titleOf(run)}`;
+const documentUrl = ({ doc }: Run) => `/dokumente/${doc.id}`;
+
+/** More sheets than this do not fit on one stop. */
+const PILE = 5;
+function Pile({ runs, total = runs.length }: { runs: Run[]; total?: number }) {
+  const shown = runs.slice(0, PILE);
   return (
-    <section class={`stand${shell.unavailable ? " stale" : ""}`} aria-labelledby="h-bestand">
-      <div class="stand-head">
-        <h2 id="h-bestand">Bestand</h2>
-        <p>{count(total, "Dokument", "Dokumente")} in Paperless</p>
-      </div>
-      <div
-        class="stand-bar"
-        role="img"
-        aria-label={standings.map(({ key, name }) => `${name} ${counts[key]}`).join(", ")}
+    <div class="pile">
+      {shown.map((run) => (
+        <a key={run.doc.id} href={documentUrl(run)} aria-label={label(run)}>
+          <Sheet standing={run.doc.standing} />
+        </a>
+      ))}
+      {total > shown.length && <span class="pile-more">+{total - shown.length}</span>}
+    </div>
+  );
+}
+function stopText(runs: Run[]): { text: string; look: string } {
+  const at = (standing: Standing) => runs.filter(({ doc }) => doc.standing === standing);
+  const [running] = at("laeuft");
+  const read = at("liest").length;
+  const stuck = at("fehler").length;
+  const waiting = at("wartet").length;
+  if (running) return { text: `1 läuft ${sinceText(running.since)}`, look: " stop-on" };
+  if (read) return { text: `${read} ${read === 1 ? "wird" : "werden"} gelesen`, look: " stop-on" };
+  if (stuck) return { text: `${stuck} ${stuck === 1 ? "hängt" : "hängen"}`, look: " stop-stuck" };
+  if (waiting) return { text: `${waiting} ${waiting === 1 ? "wartet" : "warten"}`, look: "" };
+  return { text: "frei", look: " stop-empty" };
+}
+function Zone({
+  look,
+  number,
+  name,
+  href,
+  children,
+}: {
+  look: string;
+  number: number;
+  name: string;
+  href: string;
+  children?: string;
+}) {
+  return (
+    <a class={`zone zone-${look}`} href={href}>
+      <b>{number.toLocaleString("de-DE")}</b> <span>{name}</span>
+      <small>{children}</small>
+    </a>
+  );
+}
+/** The whole workflow. Every sheet is a document, at the place where it is right now. */
+function Line({ data, down }: { data: Overview; down: string[] }) {
+  const { shell, moving, stuck, recent } = data;
+  const { counts } = shell;
+  const all = [...stuck, ...moving];
+  const waiting = moving.filter(({ position }) => position === 0);
+  const beyond = moving.filter(({ doc, position }) => doc.standing === "wartet" && position > 0);
+  const [active] = moving.filter(({ doc }) => doc.standing === "laeuft");
+  const working = counts.laeuft + counts.liest;
+  const reason = data.trouble && explain(data.trouble.reason).title;
+  return (
+    <section class="line" aria-label="Der Ablauf mit allen Dokumenten">
+      <Zone
+        look="wait"
+        number={counts.wartet}
+        name={counts.wartet === 1 ? "wartet" : "warten"}
+        href="/ablauf#wartet"
       >
-        {present.map(({ key, fill, name }) => (
-          <span
-            key={key}
-            class={`stand-seg fill-${fill}`}
-            style={`flex:${counts[key]} 0 0`}
-            title={`${name}: ${counts[key]}`}
-          />
-        ))}
+        {counts.wartet ? (reason ?? "sind gleich an der Reihe") : "nichts in der Schlange"}
+      </Zone>
+      <Zone
+        look={working ? "work" : "idle"}
+        number={working}
+        name="in Arbeit"
+        href="/ablauf#arbeit"
+      >
+        {active
+          ? `Nr. ${active.doc.id} läuft gerade durch Schritt ${active.position}`
+          : working
+            ? "Mistral liest"
+            : "gerade ist Ruhe"}
+      </Zone>
+      <Zone
+        look={counts.fehler ? "stuck" : "calm"}
+        number={counts.fehler}
+        name={counts.fehler === 1 ? "hängt" : "hängen"}
+        href="/ablauf#haengt"
+      >
+        {stuck[0] ? sinceText(stuck[0].since) : "alles läuft durch"}
+      </Zone>
+      <Zone look="done" number={counts.fertig} name="fertig" href="/ablauf#fertig">
+        {`${data.today} davon heute`}
+      </Zone>
+      <div class="entrance">
+        <Pile runs={waiting} total={Math.max(0, counts.wartet - beyond.length)} />
+        <div class="track" aria-hidden="true">
+          <span class="end end-open" />
+        </div>
+        <div class="under">
+          <p class="name">Eingang</p>
+          <p class="state">
+            {counts.wartet ? `${counts.wartet} in der Schlange` : "nichts wartet"}
+          </p>
+          {counts.offen > 0 && (
+            <p class="state">
+              <a href="/ablauf?stand=offen">
+                {counts.offen.toLocaleString("de-DE")} nicht gestartet
+              </a>
+            </p>
+          )}
+        </div>
       </div>
-      <ul class="stand-key">
-        {standings.map(({ key, name, fill, href }) => (
-          <li key={key}>
-            <a class="stand-item" href={href}>
-              <span class="stand-n">{counts[key].toLocaleString("de-DE")}</span>
-              <span class="stand-name">
-                <span class={`swatch fill-${fill}`} aria-hidden="true" />
-                {name}
-              </span>
-              <span class="stand-note">{notes[key]}</span>
-            </a>
-          </li>
-        ))}
-      </ul>
+      <ol class="stops">
+        {steps.map(({ key, name, service }, index) => {
+          const runs = all.filter(({ position }) => position === index + 1);
+          const { text, look } = stopText(runs);
+          return (
+            <li key={key} class={`stop${look}`}>
+              <Pile
+                runs={runs}
+                total={index === 0 ? Math.max(runs.length, counts.liest) : undefined}
+              />
+              <div class="track" aria-hidden="true">
+                <span class="number">{index + 1}</span>
+              </div>
+              <div class="under">
+                <p class="name">
+                  <span class="hidden">Schritt {index + 1}: </span>
+                  {name}
+                </p>
+                <p class="state">{text}</p>
+                <p class="service">{service}</p>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      <div class="arrival">
+        <Pile runs={recent.slice(0, 4)} />
+        <div class="track" aria-hidden="true">
+          <span class="end end-done">
+            <Icon name="check" />
+          </span>
+        </div>
+        <div class="under">
+          <p class="name">In Paperless</p>
+          <p class="state">
+            {recent[0] ? `zuletzt ${dateText(recent[0].job?.updated_at)}` : "noch keins"}
+          </p>
+        </div>
+      </div>
+      <p class="services">
+        {down.length ? (
+          <>
+            Antwortet gerade nicht: {down.join(", ")}.{" "}
+            <a href="/einstellungen#dienste">Dienste ansehen</a>
+          </>
+        ) : (
+          "Keine Störung bei den fünf Diensten bekannt."
+        )}
+      </p>
     </section>
   );
 }
-function Backfill({ shell, batch }: { shell: Shell; batch?: Batch }) {
-  const open = shell.counts.offen;
-  if (!open && !batch?.open) return null;
-  return (
-    <Part
-      id="altbestand"
-      title="Altbestand"
-      note="Neue Dokumente bearbeitet der Dienst von selbst, alte erst, wenn du sie startest."
-    >
-      <div class="part-body">
-        <p>
-          {count(open, "Dokument ist", "Dokumente sind")} noch nicht bearbeitet.
-          {batch && batch.open > 0 && ` Gerade läuft: ${batch.finished} von ${batch.size} fertig.`}
-        </p>
-        <div class="actions">
-          <a class="btn" id="altbestand-link" href="/einstellungen#h-altbestand">
-            Altbestand steuern
-          </a>
+/** The switch between trying single documents and running without a person. */
+function Automatic({ shell, heldBack }: { shell: Shell; heldBack: number }) {
+  if (shell.automatic)
+    return (
+      <section class="switch switch-on" aria-labelledby="automatik">
+        <div>
+          <h2 id="automatik">Automatik ist an</h2>
+          <p>Neue Dokumente laufen von selbst durch alle fünf Schritte.</p>
         </div>
+        <Action to="/automatik" name="an" value="nein">
+          Automatik ausschalten
+        </Action>
+      </section>
+    );
+  const held = count(heldBack, "neues Dokument wartet", "neue Dokumente warten");
+  return (
+    <section class="switch" aria-labelledby="automatik">
+      <div>
+        <h2 id="automatik">Automatik ist aus</h2>
+        <p>
+          Zum Ausprobieren: An Mistral und die Modelle geht nur, was du selbst startest.
+          {heldBack > 0 && ` ${held} darauf.`}
+        </p>
       </div>
-    </Part>
+      <Action
+        to="/automatik"
+        name="an"
+        value="ja"
+        strong
+        confirm={`Automatik einschalten? Neue Dokumente gehen dann von selbst an Mistral, Gemini und GPT, und die Felder werden in Paperless geschrieben.${heldBack ? ` ${held} und starten sofort.` : ""}`}
+      >
+        Automatik einschalten
+      </Action>
+    </section>
   );
 }
-const recentHeadings = ["Dokument", "Typ", "Absender", "Geschrieben", "Fertig"];
-function Recent({ rows, shell }: { rows: HistoryRow[]; shell: Shell }) {
+function Stuck({ stuck, shell }: { stuck: Run[]; shell: Shell }) {
+  const [run] = stuck;
+  if (!run) return null;
+  const { title, text } = explain(run.reason ?? "");
+  const stop = steps[run.position - 1]?.name ?? "";
+  const others = shell.counts.fehler - 1;
   return (
-    <Part id="recent" title="Zuletzt fertig" wide>
-      {rows.length ? (
-        <Ledger headings={recentHeadings}>
-          {rows.map(({ doc, written, job }) => (
-            <tr key={doc.id}>
-              <td class="cell-main">
-                <a href={`${shell.externalUrl}/documents/${doc.id}/details`}>
-                  {doc.title || `Nr. ${doc.id}`}
-                </a>
-              </td>
-              <Cells
-                headings={recentHeadings}
-                of={[
-                  doc.document_type ?? "ohne Typ",
-                  doc.correspondent ?? "ohne Absender",
-                  count(written.length, "Feld", "Felder"),
-                  dateText(job?.updated_at),
-                ]}
-              />
-            </tr>
-          ))}
-        </Ledger>
+    <Message
+      title={`Nr. ${run.doc.id} hängt bei „${stop}“: ${title}`}
+      actions={
+        <>
+          {run.job && (
+            <Action to={`/laeufe/${run.job.id}/erneut`} strong>
+              <Icon name="again" />
+              Noch einmal versuchen
+            </Action>
+          )}
+          <PaperlessLink url={shell.externalUrl} id={run.doc.id} />
+        </>
+      }
+    >
+      {text} <a href={documentUrl(run)}>{titleOf(run)} ansehen</a>
+      {others > 0 && (
+        <>
+          {" "}
+          oder <a href="/ablauf#haengt">{count(others, "weiteres", "weitere")}</a>
+        </>
+      )}
+    </Message>
+  );
+}
+function OldDocuments({ shell, batch }: { shell: Shell; batch?: Batch }) {
+  const open = shell.counts.offen;
+  const started = shell.total - open;
+  const share = shell.total ? Math.round((started / shell.total) * 100) : 0;
+  return (
+    <div id="offene">
+      <p class="old-number">
+        <b>{open.toLocaleString("de-DE")}</b> {open === 1 ? "Dokument ist" : "Dokumente sind"} noch
+        nicht gestartet
+      </p>
+      <div class="bar" role="img" aria-label={`${started} von ${shell.total} gestartet`}>
+        <i style={`width:${share}%`} />
+      </div>
+      {batch && batch.open > 0 ? (
+        <>
+          <p class="quiet">
+            Gerade läuft ein Stapel: {batch.finished} von {batch.size} fertig.
+          </p>
+          <Action to="/offene/anhalten">Anhalten</Action>
+        </>
       ) : (
-        <Empty title="Noch ist kein Dokument fertig." />
-      )}
-    </Part>
-  );
-}
-function linkResult(run?: LinkRun) {
-  if (!run) return "steht noch aus";
-  const { report, job } = run;
-  if (report) return `${report.linked} verknüpft, ${report.rejected} passten nicht`;
-  return technical(job.last_error);
-}
-function Links({ link, config }: { link?: LinkRun; config: Config["documentLinks"] }) {
-  const ran = link && !["queued", "running"].includes(link.job.state) ? link : undefined;
-  const next = ran && Date.parse(ran.job.created_at) + config.intervalDays * DAY;
-  return (
-    <Part
-      id="linkjob"
-      title="Verknüpfungen"
-      note="Verbindet Dokumente, die dieselbe Nummer nennen und zusammengehören."
-    >
-      <div class="part-body">
-        {config.enabled ? (
+        open > 0 && (
           <>
-            <Facts
-              className="factrow"
-              of={[
-                ["Letzter Lauf", ran ? dateText(ran.job.created_at) : "noch keiner"],
-                ["Ergebnis", linkResult(ran)],
-                ["Nächster Lauf", next ? dateText(new Date(next).toISOString()) : "in Kürze"],
-              ]}
-            />
-            <form class="actions" method="post" action="/verknuepfung/lauf">
-              <button class="btn" type="submit" id="verknuepfung-lauf">
-                Jetzt ausführen
-              </button>
-            </form>
+            <p class="quiet">Neueste zuerst. Mistral liest jedes neu und berechnet jede Seite.</p>
+            <div class="row">
+              <Action to="/offene/starten" name="anzahl" value={Math.min(open, 10)} strong>
+                Nächste {Math.min(open, 10)} starten
+              </Action>
+              {open > 10 && (
+                <Action
+                  to="/offene/starten"
+                  name="anzahl"
+                  value={open}
+                  confirm={`Wirklich alle ${open} Dokumente starten? Mistral liest jedes neu und berechnet jede Seite. Vorhandene falsche Werte werden korrigiert.`}
+                >
+                  Alle {open} starten
+                </Action>
+              )}
+            </div>
           </>
-        ) : (
-          <p>
-            Ausgeschaltet. Einschalten kannst du sie unter <code>documentLinks</code> in der
-            Konfiguration.
-          </p>
-        )}
-      </div>
-    </Part>
+        )
+      )}
+    </div>
   );
 }
-function headline(shell: Shell): { title: string; lede: string } {
-  const { counts, total } = shell;
-  if (!total)
-    return { title: "Willkommen", lede: "Der Dienst liest gerade ein, was in Paperless liegt." };
-  if (counts.fehler)
-    return {
-      title: "Einige Dokumente hängen",
-      lede: `${count(counts.fehler, "Dokument kommt", "Dokumente kommen")} nicht von selbst weiter.`,
-    };
-  const working = counts.laeuft + counts.text;
-  if (working)
-    return {
-      title: "Der Dienst arbeitet",
-      lede: `${count(working, "Dokument ist", "Dokumente sind")} in Arbeit. Du musst nichts tun.`,
-    };
-  return {
-    title: counts.offen ? "Gerade nichts zu tun" : "Alles erledigt",
-    lede: "Neue Dokumente bearbeitet der Dienst von selbst.",
-  };
-}
-export function OverviewPage({ data, notice }: { data: OverviewData; notice?: string }) {
-  const { shell, running, trouble } = data;
-  const problem = trouble && explain(trouble.reason);
+export function RunList({ runs, wide }: { runs: Run[]; wide?: (run: Run) => string }) {
   return (
-    <Layout
-      {...headline(shell)}
-      active="uebersicht"
-      shell={shell}
-      notice={notice}
-      refresh={{ from: "/", every: 30 }}
-      action={
-        shell.counts.fehler > 0 && (
-          <a class="btn btn-primary" id="fehler-ansehen" href="/verlauf?stand=fehler">
-            Ansehen
+    <ol class={wide ? "list list-wide" : "list"}>
+      {runs.map((run) => (
+        <li key={run.doc.id}>
+          <a href={documentUrl(run)}>
+            <span class="time">{dateText(run.job?.updated_at)}</span>
+            <span class="who">
+              <b>
+                {wide && <span class="nr">Nr. {run.doc.id}</span>} {titleOf(run)}
+              </b>
+              <span>
+                {run.job?.last_error
+                  ? "kein Text zu lesen"
+                  : `${run.doc.document_type ?? "ohne Typ"}, ${run.doc.correspondent ?? "ohne Absender"}`}
+              </span>
+            </span>
+            {wide && <span class="time took">{wide(run)}</span>}
+            <Icon name="forward" />
           </a>
-        )
-      }
-      summary={
-        <Facts
-          className="infoblock"
-          of={[
-            ["Heute fertig", data.today],
-            ["Altbestand offen", shell.counts.offen],
-            ["Stand", dateText(shell.synced)],
-          ]}
-        />
-      }
-    >
-      {!data.polling && (
-        <Alert kind="warn" title="Der Dienst ist ausgeschaltet">
-          Er bearbeitet nichts, bis <code>polling.enabled</code> in der Konfiguration eingeschaltet
-          ist.
-        </Alert>
-      )}
-      {trouble && problem && (
-        <Alert kind="warn" title={problem.title}>
-          {count(trouble.n, "Dokument wartet", "Dokumente warten")} seit {dateText(trouble.since)}{" "}
-          auf Text. {problem.text} <a href="/verlauf?stand=text">Wartende ansehen</a>
-        </Alert>
-      )}
-      <Stock shell={shell} />
-      {running && (
-        <Part id="now" title="Gerade">
-          <p class="state-line">
-            <Steps row={running} />
-            <a href={`${shell.externalUrl}/documents/${running.doc.id}/details`}>
-              {running.doc.title || `Nr. ${running.doc.id}`}
-            </a>
-            <small class="step-of">
-              Schritt {running.step + 1} von 5: {stepNames[running.step]}
-            </small>
-          </p>
-        </Part>
-      )}
-      <Backfill shell={shell} batch={data.batch} />
-      <Recent rows={data.recent} shell={shell} />
-      <Links link={data.link} config={data.links} />
-      <Part id="services" title="Dienste">
-        <Services services={data.services} />
-      </Part>
+        </li>
+      ))}
+    </ol>
+  );
+}
+export function OverviewPage({ data, batch, polling, down, notice }: OverviewProps) {
+  const { shell, recent } = data;
+  const busy = shell.counts.laeuft + shell.counts.liest + shell.counts.wartet > 0;
+  return (
+    <Layout title="Übersicht" active="uebersicht" shell={shell} notice={notice}>
+      <h1 class="hidden">Übersicht</h1>
+      <Live from="/" every={busy ? 5 : 30} also="#offene,#zuletzt">
+        {!polling && (
+          <Message title="Der Dienst ist ausgeschaltet">
+            Er bearbeitet nichts, bis <code>polling.enabled</code> in der Konfiguration
+            eingeschaltet ist.
+          </Message>
+        )}
+        <Line data={data} down={down} />
+        <Automatic shell={shell} heldBack={data.heldBack} />
+        <Stuck stuck={data.stuck} shell={shell} />
+      </Live>
+      <div class="columns">
+        <section aria-labelledby="starten">
+          <h2 id="starten">Starten</h2>
+          <form class="single" method="post" action="/dokumente/bearbeiten">
+            <label for="nummer">Ein bestimmtes Dokument</label>
+            <div class="row">
+              <input
+                id="nummer"
+                name="nummer"
+                required
+                autocomplete="off"
+                placeholder="Nummer oder Adresse aus Paperless"
+              />
+              <button class="btn btn-strong" type="submit">
+                Starten
+              </button>
+            </div>
+          </form>
+          <OldDocuments shell={shell} batch={batch} />
+        </section>
+        <section aria-labelledby="h-zuletzt">
+          <h2 id="h-zuletzt">Zuletzt fertig</h2>
+          <div id="zuletzt">
+            {recent.length ? (
+              <>
+                <RunList runs={recent} />
+                <a class="more" href="/ablauf#fertig">
+                  Alle {shell.counts.fertig.toLocaleString("de-DE")} im Ablauf
+                  <Icon name="forward" />
+                </a>
+              </>
+            ) : (
+              <p class="quiet">Noch ist kein Dokument fertig.</p>
+            )}
+          </div>
+        </section>
+      </div>
     </Layout>
   );
 }

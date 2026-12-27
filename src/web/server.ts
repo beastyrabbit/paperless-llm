@@ -5,8 +5,9 @@ import type { Secrets } from "../config/index.js";
 import { enqueue, getJob } from "../db/store.js";
 import {
   currentBatch,
-  findDocuments,
   processOne,
+  type Standing,
+  setAutomatic,
   startBackfill,
   stopBackfill,
   syncArchive,
@@ -18,13 +19,15 @@ import { serveAssets } from "./assets.js";
 import { guard } from "./guard.js";
 import {
   finishedToday,
-  historyRows,
   linkRuns,
-  ocrTrouble,
-  runningJobs,
+  ocrTroubleSince,
+  overviewData,
+  runsOf,
   shellData,
+  writtenValues,
 } from "./model.js";
-import { HistoryPage, isStanding } from "./views/history.js";
+import { DocumentPage } from "./views/document.js";
+import { FlowPage } from "./views/flow.js";
 import { ErrorPage, type notices, type Page } from "./views/layout.js";
 import { OverviewPage } from "./views/overview.js";
 import { type ServiceState, SettingsPage } from "./views/settings.js";
@@ -44,9 +47,9 @@ type Action = (c: HttpContext) => Promise<[path: string, notice: Notice]>;
 
 function services(ctx: Context, secrets: Secrets): ServiceState[] {
   const { decision, llm } = ctx.config;
-  const trouble = ocrTrouble(ctx);
+  const trouble = ocrTroubleSince(ctx);
   const local = llm.defaultProvider === "local";
-  const mistral = trouble && { ok: false, since: trouble.since };
+  const mistral = trouble ? { ok: false, since: trouble } : undefined;
   return [
     {
       name: "Paperless",
@@ -57,7 +60,7 @@ function services(ctx: Context, secrets: Secrets): ServiceState[] {
     },
     {
       name: "Mistral OCR",
-      task: "liest jedes Dokument beim Import in Paperless",
+      task: "liest den Text jedes Dokuments",
       model: "mistral-ocr-latest",
       health: mistral,
     },
@@ -85,8 +88,7 @@ function services(ctx: Context, secrets: Secrets): ServiceState[] {
   ];
 }
 const pageOf = (path: string): Page => {
-  if (path.startsWith("/dokumente")) return "verlauf";
-  if (path.startsWith("/verlauf")) return "verlauf";
+  if (/^\/(?:ablauf|dokumente|laeufe)/.test(path)) return "ablauf";
   return path.startsWith("/einstellungen") ? "einstellungen" : "uebersicht";
 };
 function describe(error: unknown): { status: ContentfulStatusCode; message: string } {
@@ -147,46 +149,51 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
     await syncArchive(ctx).catch(() => {
       unavailable = true;
     });
-    const recent = findDocuments(ctx, { standing: "fertig", limit: 5 });
-    const [active] = runningJobs(ctx);
-    const running = active ? findDocuments(ctx, { id: active.doc_id, limit: 1 }) : [];
     return html(
       c,
       OverviewPage({
         notice: notice(c),
+        data: overviewData(ctx, unavailable),
+        batch: currentBatch(ctx),
+        polling: ctx.config.polling.enabled,
+        down: services(ctx, secrets)
+          .filter(({ health: state }) => state?.ok === false)
+          .map(({ name }) => name),
+      }),
+    );
+  });
+  app.get("/ablauf", (c) => {
+    const query = (c.req.query("q") ?? "").trim().slice(0, 200);
+    const limit = z.coerce.number().int().min(1).max(5000).catch(50).parse(c.req.query("anzahl"));
+    const open = c.req.query("stand") === "offen";
+    const list = (...standings: Standing[]) => runsOf(ctx, { standings, query, limit });
+    const runs = open
+      ? list("offen")
+      : [...list("fehler", "laeuft", "liest", "wartet"), ...list("fertig")];
+    // A search goes through the whole archive.
+    if (query && !open) runs.push(...list("offen"));
+    return html(
+      c,
+      FlowPage({
+        notice: notice(c),
         data: {
-          shell: shellData(ctx, unavailable),
-          batch: currentBatch(ctx),
-          running: active && historyRows(ctx, running)[0],
-          recent: historyRows(ctx, recent),
-          link: linkRuns(ctx, 1)[0],
-          links: ctx.config.documentLinks,
-          trouble: ocrTrouble(ctx),
-          services: services(ctx, secrets),
-          polling: ctx.config.polling.enabled,
+          shell: shellData(ctx),
+          runs,
           today: finishedToday(ctx),
+          filter: { open, query, limit },
         },
       }),
     );
   });
-  app.get("/verlauf", (c) => {
-    const standing = c.req.query("stand") ?? "";
-    const filter = {
-      standing: isStanding(standing) ? standing : undefined,
-      query: (c.req.query("q") ?? "").slice(0, 200),
-      limit: z.coerce.number().int().min(1).max(5000).catch(50).parse(c.req.query("anzahl")),
-    };
+  app.get("/dokumente/:id", (c) => {
+    const docId = positiveId.parse(c.req.param("id"));
+    const [run] = runsOf(ctx, { id: docId, limit: 1 });
+    if (!run) throw new ActionError(404, `Dokument ${docId} gibt es in Paperless nicht.`);
     return html(
       c,
-      HistoryPage({
+      DocumentPage({
         notice: notice(c),
-        data: {
-          shell: shellData(ctx),
-          rows: historyRows(ctx, findDocuments(ctx, filter)),
-          runs: linkRuns(ctx, 5),
-          today: finishedToday(ctx),
-          filter,
-        },
+        data: { shell: shellData(ctx), run, written: writtenValues(ctx, run) },
       }),
     );
   });
@@ -199,7 +206,7 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
         catalog,
         shell: shellData(ctx, !catalog),
         services: services(ctx, secrets),
-        batch: currentBatch(ctx),
+        runs: linkRuns(ctx, 5),
         notice: notice(c),
       }),
     );
@@ -211,7 +218,7 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
         409,
         `Dokument ${docId} gibt es in Paperless nicht, oder es ist schon in Arbeit.`,
       );
-    return [`/verlauf?q=${docId}`, "dokument"];
+    return [`/dokumente/${docId}`, "dokument"];
   };
   act("/dokumente/:id/bearbeiten", async (c) =>
     processDocument(positiveId.parse(c.req.param("id"))),
@@ -224,14 +231,14 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
     await syncArchive(ctx, 0);
     return processDocument(positiveId.parse(number[1]));
   });
-  act("/verlauf/:id/erneut", async (c) => {
+  act("/laeufe/:id/erneut", async (c) => {
     const found = job(c);
     if (!["failed", "retry_wait"].includes(found.state))
       throw new ActionError(409, "Dieser Lauf braucht keinen neuen Versuch.");
     retryJob(ctx, found.id);
-    return ["/verlauf", "versuch"];
+    return [`/dokumente/${found.doc_id}`, "versuch"];
   });
-  act("/altbestand/starten", async (c) => {
+  act("/offene/starten", async (c) => {
     const size = positiveId.max(100_000).parse((await c.req.formData()).get("anzahl"));
     if ((currentBatch(ctx)?.open ?? 0) > 0)
       throw new ActionError(
@@ -239,11 +246,16 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
         "Es läuft schon etwas. Warte, bis es fertig ist, oder halte es an.",
       );
     startBackfill(ctx, size);
-    return ["/verlauf", "stapel"];
+    return ["/", "stapel"];
   });
-  act("/altbestand/anhalten", async () => {
+  act("/offene/anhalten", async () => {
     stopBackfill(ctx);
-    return ["/einstellungen", "gestoppt"];
+    return ["/", "gestoppt"];
+  });
+  act("/automatik", async (c) => {
+    const on = z.enum(["ja", "nein"]).parse((await c.req.formData()).get("an")) === "ja";
+    setAutomatic(ctx, on);
+    return ["/", on ? "an" : "aus"];
   });
   act("/verknuepfung/lauf", async () => {
     if (!ctx.config.documentLinks.enabled)
@@ -251,7 +263,7 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
     const [last] = linkRuns(ctx, 1);
     if (!last || !["queued", "running"].includes(last.job.state))
       enqueue(ctx.db, 0, "links", `links:${newId()}`, ctx.configHash);
-    return ["/", "lauf"];
+    return ["/einstellungen", "lauf"];
   });
   return app;
 }

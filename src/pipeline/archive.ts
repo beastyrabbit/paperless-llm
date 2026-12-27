@@ -1,10 +1,12 @@
 import { enqueue, type Job } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
-import { id, now } from "../util.js";
+import { id, json, now } from "../util.js";
 import type { Context } from "./context.js";
 
 /** Prefix of the job keys for old documents, followed by the batch. */
 export const BACKFILL = "backfill:";
+/** Prefix of the job keys for documents that started by themselves. */
+const NEW = "new:";
 /** Old documents lose their text until Mistral has read them, so only a few wait at a time. */
 const READ_AT_ONCE = 10;
 const SYNC_EVERY_MS = 300_000;
@@ -31,6 +33,31 @@ export function saveText(ctx: Context, docId: number, text?: string) {
 /** Documents from before this service was started for the first time. */
 export const isOld = (ctx: Context, { added }: Pick<PaperlessDocument, "added">) =>
   Date.parse(added) < Date.parse(read(ctx, "new_since") ?? now());
+
+/**
+ * Whether new documents start by themselves. It is off until a person turns it on, so that the first
+ * documents can be tried one by one.
+ */
+export const isAutomatic = (ctx: Context) => read(ctx, "automatic") === "on";
+export function setAutomatic(ctx: Context, on: boolean) {
+  write(ctx, "automatic", on ? "on" : "off");
+  // The next look at the archive starts what has arrived in the meantime.
+  if (on) ctx.db.prepare("DELETE FROM service_state WHERE key='archive_synced'").run();
+  else
+    ctx.db
+      .prepare(
+        `DELETE FROM jobs WHERE idempotency_key LIKE '${NEW}%' AND state='queued' AND attempts=0`,
+      )
+      .run();
+}
+/** Documents that arrived while new ones did not start by themselves. */
+export const countHeldBack = (ctx: Context) =>
+  ctx.db
+    .prepare(
+      `SELECT count(*) FROM (${DOCUMENTS}) WHERE standing='offen' AND julianday(added)>=julianday(?)`,
+    )
+    .pluck()
+    .get(read(ctx, "new_since") ?? now()) as number;
 
 /** Keeps the local list of all documents fresh enough for the pages. */
 export async function syncArchive(ctx: Context, maxAgeMs = SYNC_EVERY_MS) {
@@ -61,7 +88,7 @@ export async function syncArchive(ctx: Context, maxAgeMs = SYNC_EVERY_MS) {
       );
     write(ctx, "archive_synced", now());
   })();
-  requestNew(ctx, documents);
+  if (isAutomatic(ctx)) requestNew(ctx, documents);
   // An empty list is more likely a missing permission than an empty archive.
   if (documents.length) await forgetDeleted(ctx);
 }
@@ -81,7 +108,7 @@ function requestNew(ctx: Context, documents: PaperlessDocument[]) {
   const known = ctx.db.prepare("SELECT 1 FROM jobs WHERE doc_id=? AND stage='metadata'");
   for (const doc of documents)
     if (!isOld(ctx, doc) && !known.get(doc.id))
-      enqueue(ctx.db, doc.id, "metadata", `new:${doc.id}`, ctx.configHash);
+      enqueue(ctx.db, doc.id, "metadata", `${NEW}${doc.id}`, ctx.configHash);
 }
 
 /** Drops open jobs of documents that were deleted in Paperless. */
@@ -103,19 +130,22 @@ async function forgetDeleted(ctx: Context) {
   }
 }
 
-export type Standing = "fertig" | "laeuft" | "text" | "fehler" | "offen";
+/** `liest` is with Mistral, `laeuft` is in one of the other steps right now. */
+export type Standing = "fertig" | "laeuft" | "liest" | "wartet" | "fehler" | "offen";
 /** Where a document stands. The first rule that applies wins. */
 const STANDING = `CASE
-  WHEN ocr.state IN ('queued','running','retry_wait') THEN 'text'
-  WHEN meta.state IN ('queued','running','retry_wait') THEN 'laeuft'
+  WHEN ocr.state IN ('queued','running') THEN 'liest'
+  WHEN ocr.state='retry_wait' THEN 'wartet'
+  WHEN meta.state='running' THEN 'laeuft'
+  WHEN meta.state IN ('queued','retry_wait') THEN 'wartet'
   WHEN meta.state='failed' THEN 'fehler'
   WHEN meta.state='done' THEN 'fertig'
   ELSE 'offen' END`;
 const DOCUMENTS = `SELECT d.*, ${STANDING} AS standing, 
-    meta.id AS metadata_job, meta.updated_at AS finished, ocr.id AS ocr_job, coalesce(ocr.state,'done')<>'done' AS job_is_ocr
+    meta.id AS metadata_job, meta.updated_at AS finished, meta.rowid_ AS queued, ocr.id AS ocr_job, coalesce(ocr.state,'done')<>'done' AS job_is_ocr
   FROM documents d
   LEFT JOIN jobs ocr ON ocr.idempotency_key='ocr:'||d.id
-  LEFT JOIN (SELECT *, max(rowid) FROM jobs WHERE stage='metadata' GROUP BY doc_id) meta
+  LEFT JOIN (SELECT *, max(rowid) AS rowid_ FROM jobs WHERE stage='metadata' GROUP BY doc_id) meta
     ON meta.doc_id=d.id`;
 export interface ArchiveDocument {
   id: number;
@@ -130,7 +160,7 @@ export interface ArchiveDocument {
   job_is_ocr: number;
 }
 export function countStandings(ctx: Context): Record<Standing, number> {
-  const counts = { fertig: 0, laeuft: 0, text: 0, fehler: 0, offen: 0 };
+  const counts = { fertig: 0, laeuft: 0, liest: 0, wartet: 0, fehler: 0, offen: 0 };
   const rows = ctx.db
     .prepare(`SELECT standing, count(*) n FROM (${DOCUMENTS}) GROUP BY standing`)
     .all() as { standing: Standing; n: number }[];
@@ -139,19 +169,20 @@ export function countStandings(ctx: Context): Record<Standing, number> {
 }
 export function findDocuments(
   ctx: Context,
-  filter: { standing?: Standing; query?: string; id?: number; limit: number },
+  filter: { standings?: Standing[]; query?: string; id?: number; limit: number },
 ) {
   const query = filter.query?.trim() ?? "";
   return ctx.db
     .prepare(
-      `SELECT * FROM (${DOCUMENTS}) WHERE (@only IS NOT NULL OR @standing='' AND standing<>'offen' OR standing=@standing)
+      `SELECT * FROM (${DOCUMENTS}) WHERE (@only IS NOT NULL OR standing IN (SELECT value FROM json_each(@standings)))
         AND (@only IS NULL OR id=@only)
         AND (@query='' OR id=@id OR @id=-1 AND (instr(lower(title),lower(@query))>0 OR instr(lower(coalesce(correspondent,'')),lower(@query))>0))
-        ORDER BY CASE standing WHEN 'fehler' THEN 0 WHEN 'text' THEN 1 WHEN 'laeuft' THEN 2 ELSE 3 END, finished DESC, added DESC
+        ORDER BY CASE standing WHEN 'fehler' THEN 0 WHEN 'laeuft' THEN 1 WHEN 'liest' THEN 2 WHEN 'wartet' THEN 3 ELSE 4 END,
+          CASE standing WHEN 'fertig' THEN finished END DESC, CASE WHEN standing='wartet' THEN queued END, added DESC
         LIMIT @limit`,
     )
     .all({
-      standing: filter.standing ?? "",
+      standings: json(filter.standings ?? []),
       query,
       id: /^\d+$/.test(query) ? Number(query) : -1,
       only: filter.id ?? null,
@@ -183,7 +214,7 @@ export function startBackfill(ctx: Context, size: number) {
 /** Processes one document, also if it is finished or failed. False if it is unknown or in work. */
 export function processOne(ctx: Context, docId: number) {
   const [doc] = findDocuments(ctx, { id: docId, limit: 1 });
-  if (!doc || ["laeuft", "text"].includes(doc.standing)) return false;
+  if (!doc || ["laeuft", "liest", "wartet"].includes(doc.standing)) return false;
   // Not part of a batch, so it does not wait behind one.
   enqueue(ctx.db, docId, "metadata", `pick:${id()}`, ctx.configHash);
   return true;

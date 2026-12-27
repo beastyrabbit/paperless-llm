@@ -28,7 +28,7 @@ from paperless_ocr_mistral.config import Config, ConfigError, load
 from paperless_ocr_mistral.engine import results_for
 from paperless_ocr_mistral.images import image_to_pdf
 from paperless_ocr_mistral.ledger import BudgetExhausted, GivenUp, Ledger, TooSoon
-from paperless_ocr_mistral.state import BLANK, BLOCKED, PENDING, is_marker, marker
+from paperless_ocr_mistral.state import BLANK, BLOCKED, NOT_REQUESTED, PENDING, is_marker, marker
 from paperless_ocr_mistral.text import document_text
 
 if TYPE_CHECKING:
@@ -126,7 +126,11 @@ class MistralDocumentParser:
         path = Path(document_path)
         ocr = OcrConfig()
         try:
-            source, pages = self._recognise(path, mime_type, load(), ocr)
+            config = load()
+            if config.on_request and _stored_text(path) is None:
+                self._text = marker(PENDING, NOT_REQUESTED)
+                return
+            source, pages = self._recognise(path, mime_type, config, ocr)
         except ConfigError as error:
             self._postpone(path, PENDING, str(error))
             return

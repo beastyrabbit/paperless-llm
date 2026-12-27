@@ -40,7 +40,7 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.ok(ready, "Built CLI did not become healthy");
-  for (const path of ["/", "/verlauf", "/einstellungen"]) {
+  for (const path of ["/", "/ablauf", "/einstellungen"]) {
     const response = await fetch(base + path);
     assert.equal(response.status, 200, path);
     assert.match(response.headers.get("content-type") ?? "", /text\/html/);

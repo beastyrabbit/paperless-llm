@@ -11,7 +11,7 @@ export interface Decisions {
   readable: boolean;
   fields: Candidate[];
   /** The document type the model would pick, and whether it is sure enough. */
-  type?: { guess?: number; confidence?: number; sure: boolean };
+  type?: { guess?: number; name?: string; confidence?: number; sure: boolean };
   /** The type that decided which custom fields were asked about. */
   askedFor?: string;
 }
@@ -139,12 +139,13 @@ export async function decide(
     ...Object.fromEntries(questions.map(({ question }, index) => [`q${index}`, question])),
   });
   const { readable, type } = answers;
-  const guess = types.find(({ id }) => String(id) === type?.value)?.id;
+  const { id: guess, name } = types.find(({ id }) => String(id) === type?.value) ?? {};
   return {
     readable: !(readable?.value === "no" && readable.confidence >= 0.9),
     fields: questions.flatMap(({ read }, index) => read(answers[`q${index}`]) ?? []),
     type: {
       guess,
+      name,
       confidence: type?.confidence,
       sure: guess !== undefined && (type?.confidence ?? 0) >= thresholds.documentType,
     },

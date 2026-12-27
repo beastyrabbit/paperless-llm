@@ -2,8 +2,21 @@
 
 ## Processing and recovery
 
-The service processes every document that is added after its first start. For a second
-run, use "Noch einmal bearbeiten" in `/verlauf` or add the tag `ai:requested`.
+The first page has a switch, "Automatik". It is off after the installation, also after
+the upgrade from 1.0.0:
+
+- **Off:** only documents you start yourself are sent to Mistral and the models. Start
+  them by number on the first page, or from the list under `/ablauf?stand=offen`. The tag
+  `ai:requested` and the weekly link job do nothing.
+- **On:** every document that is added after the first start is processed, including those
+  that arrived while the switch was off. The tag `ai:requested` asks for another run.
+
+Turning it off takes back what has not begun. Running documents are finished.
+
+Set `PAPERLESS_MISTRAL_ON_REQUEST=true` in Paperless. Without it, the plugin sends every new
+document to Mistral during the import, whatever the switch says.
+
+For a second run, use "Noch einmal durchlaufen lassen" on the page of the document.
 
 Each step is saved in SQLite, so a retry continues without repeating finished
 provider calls. The service distinguishes two kinds of problems:
@@ -12,7 +25,7 @@ provider calls. The service distinguishes two kinds of problems:
   key). The document waits and is tried again for as long as it takes, at most one
   hour apart.
 - **A model gives unusable answers.** After three attempts the document gets
-  `ai:failed` and is listed at the top of `/verlauf`. "Jetzt versuchen" continues
+  `ai:failed` and is listed at the top of `/ablauf`. "Noch einmal versuchen" continues
   after the last finished step.
 
 Changing the configuration restarts unfinished documents from the first step.
@@ -24,19 +37,20 @@ the record of which values a person has changed. Those may then be corrected aga
 
 Only Mistral reads documents. If it cannot, the plugin stores the document with a
 marker such as `[OCR pending: ...]` as its text. The original is safe in Paperless.
-This service looks for the markers, asks Paperless once an hour to read the
-document again, and starts the fields when the text is there.
+This service looks for the markers, asks Paperless to read the document, repeats that
+once an hour, and starts the fields when the text is there.
 
 A document in which Mistral finds no text, for example a photo, is finished without
 fields. A document Mistral cannot read, because the file is unusable or because five
-attempts broke off, is listed as failed in `/verlauf`. "Jetzt versuchen" reads it again.
+attempts broke off, is listed as stuck in `/ablauf`. "Noch einmal versuchen" reads it again.
 See the [plugin documentation](../../ocr-plugin/README.md#documents-without-text).
 
 ## Old documents
 
-Documents from before the first start wait until you start them under `/einstellungen`:
-one by its number or its address in Paperless, the next one, the next ten, or all. Check the first results in `/verlauf`,
-which shows every written value, the previous one and the passage it was read from.
+Documents from before the first start wait until you start them on the first page: one by its
+number or its address in Paperless, the next ten, or all. Check the first results on the
+pages of the documents. They show every written value, the previous one and the passage it
+was read from.
 
 Mistral reads each old document again first. The service sets its text to
 `[OCR pending: not read yet]`, keeps a copy of the old text until the new one is there,
@@ -94,7 +108,7 @@ tags:
 ## Document links
 
 The link job is separate from metadata processing. It has its own schedule, runs
-even with polling disabled. A failure affects neither import nor metadata.
+even with polling disabled, but not while "Automatik" is off. A failure affects neither import nor metadata.
 
 ```yaml
 documentLinks:
@@ -114,8 +128,8 @@ shorter than `minLength` or shared by more than `maxGroupSize` documents are
 ignored, which keeps customer numbers from linking everything.
 
 The job only adds links. It does not repeat a link you removed or a pair it has rejected.
-Documents that wait for metadata processing are left for the next run. The overview
-shows the last run. A failed run is repeated after one day. Try the rules first with
+Documents that wait for metadata processing are left for the next run. `/einstellungen`
+shows the last runs and starts one. A failed run is repeated after one day. Try the rules first with
 `node dist/cli.js links --dry-run`.
 
 ## Upgrading from 1.0.0

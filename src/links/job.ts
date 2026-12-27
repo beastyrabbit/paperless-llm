@@ -2,6 +2,7 @@ import { z } from "zod";
 import { type Change, enqueue, getJob, type Job, recordChange, updateJob } from "../db/store.js";
 import type { Catalog, PaperlessDocument } from "../paperless/client.js";
 import { applyChanges } from "../pipeline/apply.js";
+import { isAutomatic } from "../pipeline/archive.js";
 import type { Context } from "../pipeline/context.js";
 import { id, json, now } from "../util.js";
 import { type LinkPair, type LinkRule, matchLinks } from "./match.js";
@@ -196,6 +197,7 @@ export class LinkJob {
       });
       return;
     }
+    if (!isAutomatic(this.ctx)) return;
     if (last) {
       // A failed run is repeated the next day, not only after the full interval.
       const wait = last.state === "failed" ? DAY : this.ctx.config.documentLinks.intervalDays * DAY;

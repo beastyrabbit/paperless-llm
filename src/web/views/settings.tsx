@@ -1,13 +1,58 @@
 import type { Child } from "hono/jsx";
 import type { Config } from "../../config/index.js";
 import type { Catalog, Entity } from "../../paperless/client.js";
-import type { Batch } from "../../pipeline/archive.js";
 import { openKinds } from "../../pipeline/fields.js";
-import type { Shell } from "../model.js";
-import { count, dateText } from "../text.js";
-import { Cells, Empty, Facts, Ledger, Mark, Part } from "./components.js";
+import type { LinkRun, Shell } from "../model.js";
+import { count, dateText, percent, technical } from "../text.js";
+import { Action, Value, Values } from "./components.js";
 import { Layout } from "./layout.js";
 
+function Part({
+  id,
+  title,
+  note,
+  children,
+}: {
+  id: string;
+  title: string;
+  note?: string;
+  children?: Child;
+}) {
+  return (
+    <section class="part" id={id} aria-labelledby={`h-${id}`}>
+      <h2 id={`h-${id}`}>{title}</h2>
+      {note && <p class="quiet">{note}</p>}
+      {children}
+    </section>
+  );
+}
+/** Becomes a list on a narrow screen, so every cell carries its heading. */
+function Table({ headings, rows }: { headings: string[]; rows: Child[][] }) {
+  return (
+    <table>
+      <thead>
+        <tr>
+          {headings.map((heading) => (
+            <th key={heading} scope="col">
+              {heading}
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((cells) => (
+          <tr key={String(cells[0])}>
+            {cells.map((cell, index) => (
+              <td key={headings[index]} data-label={headings[index]}>
+                {cell}
+              </td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
 export interface ServiceState {
   name: string;
   task: string;
@@ -17,45 +62,28 @@ export interface ServiceState {
   /** undefined before the first contact. */
   health?: { ok: boolean; since: string };
 }
-function Health({ health }: Pick<ServiceState, "health">) {
-  if (!health) return <Mark kind="none">keine Störung bekannt</Mark>;
-  if (health.ok) return <Mark kind="ok">erreichbar</Mark>;
-  return <Mark kind="fail">gestört seit {dateText(health.since)}</Mark>;
+function healthText({ health }: ServiceState) {
+  if (!health) return "keine Störung bekannt";
+  return health.ok ? "erreichbar" : `gestört seit ${dateText(health.since)}`;
 }
-export function Services({ services, full }: { services: ServiceState[]; full?: boolean }) {
-  const headings = full
-    ? ["Dienst", "Aufgabe", "Modell", "Schlüssel", "Stand"]
-    : ["Dienst", "Aufgabe", "Stand"];
-  const secret = ({ key }: ServiceState) => {
-    if (key === undefined) return "liegt in Paperless";
-    return key ? (
-      <>
-        <span class="redacted" aria-hidden="true" />
-        <span>gesetzt</span>
-      </>
-    ) : (
-      "fehlt"
-    );
-  };
+function keyText({ key }: ServiceState) {
+  if (key === undefined) return "liegt in Paperless";
+  return key ? "gesetzt" : "fehlt";
+}
+function Services({ services }: { services: ServiceState[] }) {
   return (
-    <Ledger headings={headings}>
-      {services.map((service) => {
-        const details: Child[] = full
-          ? [<code key="model">{service.model}</code>, secret(service)]
-          : [];
-        return (
-          <tr key={service.name}>
-            <td class="cell-main">
-              <b>{service.name}</b>
-            </td>
-            <Cells
-              headings={headings}
-              of={[service.task, ...details, <Health key="health" health={service.health} />]}
-            />
-          </tr>
-        );
-      })}
-    </Ledger>
+    <Table
+      headings={["Dienst", "Aufgabe", "Modell", "Schlüssel", "Stand"]}
+      rows={services.map((service) => [
+        service.name,
+        service.task,
+        <code key="model">{service.model}</code>,
+        keyText(service),
+        <span key="state" class={service.health?.ok === false ? "bad" : undefined}>
+          {healthText(service)}
+        </span>,
+      ])}
+    />
   );
 }
 const kinds: Record<string, string> = {
@@ -79,7 +107,6 @@ function filledBy(config: Config, field: Entity) {
     ? "Lesemodell"
     : "Auswahlmodell";
 }
-const fieldHeadings = ["Feld", "Art in Paperless", "Gefüllt durch", "Gilt für"];
 function Fields({ config, catalog }: { config: Config; catalog: Catalog }) {
   const all = "jedes Dokument";
   const rows: string[][] = [
@@ -98,18 +125,8 @@ function Fields({ config, catalog }: { config: Config; catalog: Catalog }) {
         : (config.fields[field.name]?.documentTypes?.join(", ") ?? all),
     ]),
   ];
-  return (
-    <Ledger headings={fieldHeadings}>
-      {rows.map(([name, ...cells]) => (
-        <tr key={name}>
-          <td class="cell-main">{name}</td>
-          <Cells headings={fieldHeadings} of={cells} />
-        </tr>
-      ))}
-    </Ledger>
-  );
+  return <Table headings={["Feld", "Art in Paperless", "Gefüllt durch", "Gilt für"]} rows={rows} />;
 }
-const ruleHeadings = ["Fall", "Was passiert"];
 const rules = [
   ["Auswahl, bei der das Auswahlmodell sicher genug ist", "wird geschrieben"],
   ["Gelesener Wert, der wörtlich im Text steht und zum Feld passt", "wird geschrieben"],
@@ -120,177 +137,100 @@ const rules = [
   ["Mistral kann gerade nicht lesen", "Dokument wartet, es gibt keine andere Texterkennung"],
   ["Ein Dienst antwortet nicht", "Dokument wartet und wird von selbst weiter versucht"],
 ];
-/** Starts one document by its number, whether it was processed before or not. */
-function OneDocument() {
-  return (
-    <form class="filters" method="post" action="/dokumente/bearbeiten">
-      <label class="filter">
-        <span class="label">Nummer oder Adresse des Dokuments in Paperless</span>
-        <input type="text" name="nummer" required autocomplete="off" />
-      </label>
-      <button class="btn btn-primary" type="submit">
-        Dieses Dokument bearbeiten
-      </button>
-    </form>
-  );
+const DAY = 86_400_000;
+function linkResult({ job, report }: LinkRun) {
+  if (report)
+    return `${count(report.documents, "Dokument", "Dokumente")} geprüft, ${report.linked} verknüpft, ${report.rejected} passten nicht`;
+  return job.state === "failed" ? technical(job.last_error) : "läuft oder ist eingeplant";
 }
-/** Try single documents first, then release the rest. */
-function OldDocuments({ shell, batch }: { shell: Shell; batch?: Batch }) {
-  const open = shell.counts.offen;
-  if (batch && batch.open > 0)
+function Links({ config, runs }: { config: Config["documentLinks"]; runs: LinkRun[] }) {
+  const last = runs.find(({ job }) => ["done", "failed"].includes(job.state));
+  const next = last && Date.parse(last.job.created_at) + config.intervalDays * DAY;
+  if (!config.enabled)
     return (
-      <div class="part-body">
-        <Facts
-          className="factrow"
-          of={[
-            ["Läuft gerade", `${batch.finished} von ${batch.size} fertig`],
-            ["Gestartet", dateText(batch.started)],
-            ["Danach noch offen", open],
-          ]}
-        />
-        <form class="actions" method="post" action="/altbestand/anhalten">
-          <a class="btn btn-primary" href="/verlauf">
-            Ergebnisse ansehen
-          </a>
-          <button class="btn" type="submit">
-            Anhalten
-          </button>
-          <p class="actions-note">Was schon läuft, wird noch fertig.</p>
-        </form>
-      </div>
-    );
-  if (!open)
-    return (
-      <div class="part-body">
-        <p>Alle Dokumente sind bearbeitet.</p>
-      </div>
-    );
-  return (
-    <div class="part-body">
       <p>
-        {count(open, "Dokument ist", "Dokumente sind")} noch nicht bearbeitet. Probiere erst
-        einzelne aus und sieh dir im Verlauf an, was geschrieben wurde.
+        Ausgeschaltet. Einschalten kannst du sie unter <code>documentLinks</code> in der
+        Konfiguration.
       </p>
-      <form class="actions" method="post" action="/altbestand/starten">
-        <button class="btn" type="submit" name="anzahl" value="1">
-          Nächstes Dokument
-        </button>
-        {open > 10 && (
-          <button class="btn" type="submit" name="anzahl" value="10">
-            Nächste 10
-          </button>
-        )}
-        <a class="btn" href="/verlauf?stand=offen">
-          Selbst aussuchen
-        </a>
-      </form>
-      <details class="applied">
-        <summary>Alle freigeben</summary>
-        <form class="actions" method="post" action="/altbestand/starten">
-          <button class="btn" type="submit" name="anzahl" value={open}>
-            Alle {open} bearbeiten
-          </button>
-          <p class="actions-note">
-            Mistral liest dafür jedes Dokument neu und berechnet jede Seite. Vorhandene Werte werden
-            korrigiert. Was vorher da stand, zeigt der Verlauf.
-          </p>
-        </form>
-      </details>
-    </div>
+    );
+  return (
+    <>
+      <Values>
+        {runs.map((run) => (
+          <Value key={run.job.id} name={dateText(run.job.created_at)}>
+            {linkResult(run)}
+          </Value>
+        ))}
+        <Value name="Nächster Lauf">
+          {next ? dateText(new Date(next).toISOString()) : "in Kürze"}, wenn die Automatik an ist
+        </Value>
+      </Values>
+      <Action to="/verknuepfung/lauf">Jetzt ausführen</Action>
+    </>
   );
 }
-const percent = (value: number) => `${Math.round(value * 100)} Prozent`;
 export function SettingsPage({
   config,
   catalog,
   shell,
   services,
-  batch,
+  runs,
   notice,
 }: {
   config: Config;
   catalog?: Catalog;
   shell: Shell;
   services: ServiceState[];
-  batch?: Batch;
+  runs: LinkRun[];
   notice?: string;
 }) {
   const { thresholds } = config.decision;
   return (
-    <Layout
-      title="Einstellungen"
-      active="einstellungen"
-      shell={shell}
-      notice={notice}
-      lede="Hier startest du den Altbestand. Alles andere steht in der Konfigurationsdatei."
-      summary={
-        <Facts
-          className="infoblock"
-          of={[
-            ["Konfiguration", <code key="hash">{shell.configHash.slice(0, 12)}</code>],
-            [
-              "Paperless abgefragt",
-              config.polling.enabled
-                ? `alle ${config.polling.intervalMs / 1000} Sekunden`
-                : "ausgeschaltet",
-            ],
-          ]}
-        />
-      }
-    >
-      <Part
-        id="altbestand"
-        title="Altbestand"
-        note="Dokumente aus der Zeit vor diesem Dienst. Neue bearbeitet er von selbst."
-      >
-        <div class="part-body">
-          <OneDocument />
-          <OldDocuments shell={shell} batch={batch} />
-        </div>
+    <Layout title="Einstellungen" active="einstellungen" shell={shell} notice={notice}>
+      <h1>Einstellungen</h1>
+      <p class="lead">
+        Hier siehst du, womit der Dienst arbeitet. Ändern kannst du es in der Konfigurationsdatei.
+      </p>
+      <Part id="dienste" title="Dienste" note="Vom Schlüssel steht hier nur, ob er gesetzt ist.">
+        <Services services={services} />
       </Part>
       <Part
-        id="services"
-        title="Dienste"
-        note="Hier steht nur, ob ein Schlüssel gesetzt ist, nie der Schlüssel selbst."
-      >
-        <Services services={services} full />
-      </Part>
-      <Part
-        id="fields"
+        id="felder"
         title="Was gefüllt wird"
         note="Die Felder kommen aus Paperless. Ein neues Feld dort erscheint hier von selbst."
       >
         {catalog ? (
           <Fields config={config} catalog={catalog} />
         ) : (
-          <Empty title="Die Felder lassen sich gerade nicht abrufen." />
+          <p>Die Felder lassen sich gerade nicht abrufen.</p>
         )}
       </Part>
-      <Part id="rules" title="Wer entscheidet">
-        <Ledger headings={ruleHeadings}>
-          {rules.map(([rule, effect]) => (
-            <tr key={rule}>
-              <td class="cell-main">{rule}</td>
-              <Cells headings={ruleHeadings} of={[effect]} />
-            </tr>
-          ))}
-        </Ledger>
+      <Part id="regeln" title="Wer entscheidet">
+        <Table headings={["Fall", "Was passiert"]} rows={rules} />
       </Part>
-      <Part id="limits" title="Schwellen und Grenzen">
-        <Facts
-          className="factrow"
-          of={[
-            ["Dokumenttyp", `ab ${percent(thresholds.documentType)}`],
-            ["Tags", `ab ${percent(thresholds.tag)}`],
-            ["Gegenprüfung", `ab ${percent(thresholds.semanticCheck)}`],
-          ]}
-        />
+      <Part id="schwellen" title="Wie sicher das Auswahlmodell sein muss">
+        <Values>
+          <Value name="Dokumenttyp">{percent(thresholds.documentType)}</Value>
+          <Value name="Tags">{percent(thresholds.tag)}</Value>
+          <Value name="Beträge und Daten">{percent(thresholds.semanticCheck)}</Value>
+        </Values>
       </Part>
-      <Part id="raw" title="Rohdaten" note="Für die Fehlersuche. Schlüssel sind nie enthalten.">
-        <details class="applied">
+      <Part
+        id="verknuepfungen"
+        title="Verknüpfungen"
+        note="Verbindet Dokumente, die dieselbe Nummer nennen und zusammengehören."
+      >
+        <Links config={config.documentLinks} runs={runs} />
+      </Part>
+      <Part id="rohdaten" title="Rohdaten" note="Für die Fehlersuche, ohne Schlüssel.">
+        <details>
           <summary>Geprüfte Konfiguration zeigen</summary>
-          <pre class="config-json">{JSON.stringify(config, null, 2)}</pre>
+          <pre>{JSON.stringify(config, null, 2)}</pre>
         </details>
+        <p class="quiet">
+          Version {process.env.APP_VERSION ?? "0.1.0"}, Konfiguration{" "}
+          <code>{shell.configHash.slice(0, 12)}</code>
+        </p>
       </Part>
     </Layout>
   );

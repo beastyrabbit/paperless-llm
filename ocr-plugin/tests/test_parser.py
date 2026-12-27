@@ -104,7 +104,7 @@ def test_paperless_discovers_and_prefers_the_plugin(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("API_KEY", ""), ("PAGES_PER_DAY", "many"), ("ENDPOINT", "ftp://x")],
+    [("API_KEY", ""), ("PAGES_PER_DAY", "many"), ("ENDPOINT", "ftp://x"), ("ON_REQUEST", "yes")],
 )
 def test_document_waits_while_settings_are_unusable(
     scan: Path, mistral: Mistral, monkeypatch: pytest.MonkeyPatch, name: str, value: str
@@ -407,6 +407,26 @@ def test_new_document_is_stored_and_waits(
     [(_, _, outcome, noted)] = latest()
     assert outcome == ("uncertain" if pages else "failed") and reason in noted
     assert "secret body" not in caplog.text and "not-a-key" not in caplog.text
+
+
+def test_new_document_waits_for_a_request_if_told_to(
+    scan: Path,
+    mistral: Mistral,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: Callable[[Path, str], Path],
+) -> None:
+    monkeypatch.setenv("PAPERLESS_MISTRAL_ON_REQUEST", "true")
+    with MistralDocumentParser() as parser:
+        parser.parse(scan, PDF)
+        text = parser.get_text()
+        assert parser.get_thumbnail(scan, PDF).is_file()
+    assert text == "[OCR pending: waits for a request]"
+    assert mistral.requests == []
+    # The request is that Paperless processes the stored document again.
+    with MistralDocumentParser() as parser:
+        parser.parse(stored(scan, text), PDF)
+        assert parser.get_text() == "\n\n".join([*LINES, "Seite zwei"])
+    assert len(mistral.requests) == 1
 
 
 def test_blank_document_is_finished(scan: Path, mistral: Mistral) -> None:
