@@ -177,6 +177,12 @@ describe("one document", () => {
     expect(jobs()[0]?.last_error).toContain("not readable");
     expect(doc().tags).toEqual([99, 12]);
     expect(fixture.providerCalls("cloud.test")).toHaveLength(0);
+    // A person who asks again gets a new answer.
+    fixture.decide = (question) =>
+      question.type === "choice" ? [Object.keys(question.criteria)[0] ?? ""] : 0.99;
+    retryJob(fixture.ctx, jobs()[0]?.id ?? "");
+    await worker.tick();
+    expect(jobs()[0]?.state).toBe("done");
   });
 });
 describe("outages and retries", () => {
@@ -381,6 +387,83 @@ describe("old documents", () => {
     await worker.tick();
     expect(reprocessed().length).toBeGreaterThan(0);
     expect(fixture.providerCalls("decision.test")).toHaveLength(0);
+  });
+  it("are not filled from the old text when the answer to putting it back is lost", async () => {
+    setup();
+    fixture.docs.set(1, old(1));
+    await worker.tick();
+    startBackfill(fixture.ctx, 1);
+    await worker.tick();
+    doc().content = "[OCR blank]";
+    let lost = 0;
+    fixture.fail = (_url, init) => {
+      if (init.method !== "PATCH" || !String(init.body).includes("Alter Text") || lost++) return;
+      doc().content = "Alter Text";
+      return respond({}, 502);
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (let tick = 0; tick < 3; tick++) await worker.tick();
+    expect(doc().content).toBe("Alter Text");
+    expect(jobs()).toMatchObject([{ state: "done", last_error: "no text" }]);
+    expect(fixture.providerCalls("decision.test")).toHaveLength(0);
+  });
+  it("keep a text that somebody has entered in the meantime", async () => {
+    setup();
+    fixture.docs.set(1, old(1));
+    await worker.tick();
+    startBackfill(fixture.ctx, 1);
+    await worker.tick();
+    doc().content = "[OCR blank]";
+    fixture.fail = (url) => {
+      if (url.pathname.endsWith("/bulk_edit/")) doc().content = "Von Hand";
+      return undefined;
+    };
+    await worker.tick();
+    expect(doc().content).toBe("Von Hand");
+  });
+  it("keep their old text while they are in the trash", async () => {
+    setup();
+    fixture.docs.set(1, old(1));
+    fixture.docs.set(2, old(2));
+    await worker.tick();
+    startBackfill(fixture.ctx, 2);
+    await worker.tick();
+    const saved = () =>
+      fixture.db.prepare("SELECT value FROM service_state WHERE key='text:1'").all();
+    const look = async () => {
+      fixture.db.prepare("DELETE FROM service_state WHERE key='archive_synced'").run();
+      await worker.tick();
+    };
+    fixture.trash.set(1, doc());
+    fixture.docs.delete(1);
+    await look();
+    expect(saved()).toEqual([{ value: "Alter Text" }]);
+    fixture.trash.clear();
+    await look();
+    expect(saved()).toEqual([]);
+  });
+  it("keep a value somebody changes while they wait for Mistral", async () => {
+    setup();
+    fixture.docs.set(1, old(1, { title: "scan" }));
+    await worker.tick();
+    startBackfill(fixture.ctx, 1);
+    await worker.tick();
+    doc().title = "Von Hand";
+    read(1);
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ state: "done" }]);
+    expect(doc().title).toBe("Von Hand");
+  });
+  it("go on when their text is there, even while many others wait", async () => {
+    setup();
+    fixture.docs.clear();
+    for (let id = 1; id <= 12; id++) {
+      enqueue(fixture.db, id, "metadata", `backfill:x:${id}`, "h");
+      const ocr = enqueue(fixture.db, id, "ocr", `ocr:${id}`, "h");
+      updateJob(fixture.db, ocr.id, { state: id === 12 ? "done" : "retry_wait" });
+    }
+    expect(claim(fixture.ctx, "me")?.doc_id).toBe(12);
+    expect(claim(fixture.ctx, "me")).toBeUndefined();
   });
   it("keep their text if Mistral does not read this kind of file", async () => {
     setup();

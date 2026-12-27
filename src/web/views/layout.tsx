@@ -63,15 +63,21 @@ export function Layout({
               {tabs.map(([page, href, name]) => (
                 <a key={page} href={href} aria-current={page === active ? "page" : undefined}>
                   {name}
-                  {page === "ablauf" && open > 0 && (
-                    <span class="badge" title={`${open} nicht fertig`}>
-                      {open}
+                  {page === "ablauf" && (
+                    <span id="open-count">
+                      {open > 0 && (
+                        <span class="badge" title={`${open} nicht fertig`}>
+                          {open}
+                        </span>
+                      )}
                     </span>
                   )}
                 </a>
               ))}
             </nav>
-            <p class="top-state">Automatik {shell.automatic ? "an" : "aus"}</p>
+            <p class="top-state" id="top-state">
+              Automatik {shell.automatic ? "an" : "aus"}
+            </p>
           </div>
         </header>
         <main id="main">

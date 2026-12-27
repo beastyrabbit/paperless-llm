@@ -142,7 +142,10 @@ function usable(ctx: Context, doc: PaperlessDocument, answer: SenderAnswer): Cho
   if (decision === "existing" && id !== null) return { id, quote };
   const name = cleanName(answer.name);
   if (decision !== "new" || !normalize(name) || isOwner(ctx, name)) return null;
-  return normalize(quote).includes(normalize(name)) ? { create: name, quote } : null;
+  const names = (text: string, legalForm: boolean) =>
+    ` ${normalize(text, legalForm)} `.includes(` ${normalize(name, legalForm)} `);
+  // The legal form may be in the footer, but it has to be somewhere. Acme GmbH is not Acme AG.
+  return names(quote, false) && names(doc.content, true) ? { create: name, quote } : null;
 }
 /** The normal model searches. The stronger one decides about new, replaced and unclear senders. */
 export async function settleSender(

@@ -6,7 +6,7 @@ import type { Context } from "./context.js";
 /** Prefix of the job keys for old documents, followed by the batch. */
 export const BACKFILL = "backfill:";
 /** Prefix of the job keys for documents that started by themselves. */
-const NEW = "new:";
+export const NEW = "new:";
 /** Prefix of the job keys for documents that carry the request tag. */
 export const TAGGED = "metadata:";
 /** Old documents lose their text until Mistral has read them, so only a few wait at a time. */
@@ -28,6 +28,13 @@ const write = (ctx: Context, key: string, value: string) =>
 export const lastSync = (ctx: Context) => read(ctx, "archive_synced");
 /** The text a document had before Mistral reads it again. It is only kept until then. */
 export const savedText = (ctx: Context, docId: number) => read(ctx, `text:${docId}`);
+export const documentsWithSavedText = (ctx: Context) =>
+  (
+    ctx.db
+      .prepare("SELECT key FROM service_state WHERE key LIKE 'text:%'")
+      .pluck()
+      .all() as string[]
+  ).map((key) => Number(key.slice(5)));
 export function saveText(ctx: Context, docId: number, text?: string) {
   if (text) write(ctx, `text:${docId}`, text);
   else ctx.db.prepare("DELETE FROM service_state WHERE key=?").run(`text:${docId}`);
@@ -45,27 +52,31 @@ export function setAutomatic(ctx: Context, on: boolean) {
   write(ctx, "automatic", on ? "on" : "off");
   // The next look at the archive starts what has arrived in the meantime.
   if (on) ctx.db.prepare("DELETE FROM service_state WHERE key='archive_synced'").run();
-  else takeBackAutomatic(ctx);
+  else withdraw(ctx, NEW, TAGGED);
 }
 /**
- * Forgets what started by itself and has not reached the first model yet. A document whose old text
- * is put aside stays in the queue, because it gets that text back at the end.
+ * Withdraws documents that nothing has been sent for. What Mistral is reading or has just read is
+ * finished, and so is a document whose old text is put aside, because it gets that text back.
  */
-function takeBackAutomatic(ctx: Context) {
+function withdraw(ctx: Context, ...prefixes: string[]) {
   const setAside = "'text:'||doc_id IN (SELECT key FROM service_state)";
-  ctx.db.transaction(() => {
-    ctx.db
+  const byKey = prefixes.map((prefix) => `idempotency_key LIKE '${prefix}%'`).join(" OR ");
+  return ctx.db.transaction(() => {
+    const { changes } = ctx.db
       .prepare(
-        `DELETE FROM jobs WHERE (idempotency_key LIKE '${NEW}%' OR idempotency_key LIKE '${TAGGED}%')
-          AND state IN ('queued','retry_wait') AND response_json IS NULL AND NOT ${setAside}`,
+        `DELETE FROM jobs AS meta WHERE (${byKey})
+          AND state IN ('queued','retry_wait') AND response_json IS NULL AND NOT ${setAside}
+          AND NOT EXISTS (SELECT 1 FROM jobs ocr WHERE ocr.stage='ocr' AND ocr.doc_id=meta.doc_id
+            AND (ocr.state='running' OR ocr.state='done' AND ocr.updated_at>meta.created_at))`,
       )
       .run();
     ctx.db
       .prepare(
-        `DELETE FROM jobs WHERE stage='ocr' AND state<>'done' AND NOT ${setAside} AND doc_id NOT IN
-          (SELECT doc_id FROM jobs WHERE stage='metadata' AND state IN ('queued','running','retry_wait'))`,
+        `DELETE FROM jobs WHERE stage='ocr' AND state IN ('queued','retry_wait') AND NOT ${setAside}
+          AND doc_id NOT IN (SELECT doc_id FROM jobs WHERE stage='metadata' AND state IN ('queued','running','retry_wait'))`,
       )
       .run();
+    return changes;
   })();
 }
 /** Documents that arrived while new ones did not start by themselves. */
@@ -142,10 +153,16 @@ async function forgetDeleted(ctx: Context) {
   );
   // The list may be older than the document, so only a clear answer counts.
   for (const docId of missing) {
-    if (await ctx.paperless.findDocument(docId)) continue;
-    forget.run(docId);
-    saveText(ctx, docId);
+    if (!(await ctx.paperless.findDocument(docId))) forget.run(docId);
   }
+  const listed = ctx.db.prepare("SELECT 1 FROM documents WHERE id=?");
+  const unlisted = documentsWithSavedText(ctx).filter((docId) => !listed.get(docId));
+  if (!unlisted.length) return;
+  // From the trash a document can come back, and then it needs its text.
+  const trashed = await ctx.paperless.listTrash().catch(() => unlisted);
+  for (const docId of unlisted)
+    if (!trashed.includes(docId) && !(await ctx.paperless.findDocument(docId)))
+      saveText(ctx, docId);
 }
 
 /** `liest` is with Mistral, `laeuft` is in one of the other steps right now. */
@@ -238,12 +255,7 @@ export function processOne(ctx: Context, docId: number) {
   return true;
 }
 /** Takes back what has not started. The running document is finished. */
-export const stopBackfill = (ctx: Context) =>
-  ctx.db
-    .prepare(
-      `DELETE FROM jobs WHERE idempotency_key LIKE '${BACKFILL}%' AND state='queued' AND attempts=0`,
-    )
-    .run().changes;
+export const stopBackfill = (ctx: Context) => withdraw(ctx, BACKFILL);
 export interface Batch {
   size: number;
   finished: number;

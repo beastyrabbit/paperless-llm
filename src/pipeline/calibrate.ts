@@ -12,7 +12,7 @@ interface Row {
   /** Of the sure ones, how often it is the value in Paperless. */
   right: number;
 }
-const blank = { document_type: null, storage_path: null, tags: [] };
+const blank = { document_type: null, storage_path: null, tags: [], custom_fields: [] };
 
 function compare(
   rows: Record<string, Row>,

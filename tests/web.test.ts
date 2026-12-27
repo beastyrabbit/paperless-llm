@@ -220,6 +220,44 @@ describe("the automatic switch", () => {
     await worker.tick();
     expect(jobs("ocr").map(({ doc_id }) => doc_id)).toEqual([2]);
   });
+  it("asks for nothing more once it is turned off in the middle of a round", async () => {
+    start();
+    fixture.docs.clear();
+    for (const id of [1, 2, 3])
+      fixture.docs.set(id, document(id, { content: `[OCR pending: ${NOT_REQUESTED}]`, tags: [] }));
+    let asked = 0;
+    fixture.fail = (url) => {
+      if (url.pathname.endsWith("/reprocess/") && ++asked === 1) setAutomatic(fixture.ctx, false);
+      return undefined;
+    };
+    const worker = new Worker(fixture.ctx);
+    await worker.discover();
+    await worker.discover();
+    expect(asked).toBe(1);
+    // The one Mistral is reading by now is finished.
+    const reading = jobs("ocr").map(({ doc_id }) => doc_id);
+    expect(reading).toHaveLength(1);
+    doc(reading[0]).content = document().content;
+    await worker.tick();
+    expect(jobs()).toMatchObject([{ doc_id: reading[0], state: "done" }]);
+  });
+  it("leaves old documents alone, and keeps what a person has asked for again", async () => {
+    start();
+    const pending = "[OCR pending: HTTP 503]";
+    fixture.docs.set(1, document(1, { content: pending, tags: [], added: "2025-01-01T00:00:00Z" }));
+    fixture.docs.set(2, document(2, { tags: [] }));
+    fixture.fail = (url) => (url.host === "decision.test" ? respond({}, 400) : undefined);
+    const worker = new Worker(fixture.ctx);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await worker.tick();
+      updateJob(fixture.db, jobs()[0]?.id ?? "", { next_attempt_at: null });
+    }
+    expect(jobs("ocr")).toEqual([]);
+    updateJob(fixture.db, jobs()[0]?.id ?? "", { state: "failed" });
+    await post(`/laeufe/${jobs()[0]?.id}/erneut`);
+    await post("/automatik", { an: "nein" });
+    expect(jobs()).toMatchObject([{ doc_id: 2, state: "queued" }]);
+  });
   it("is off in a new installation", () => {
     start();
     fixture.db.prepare("DELETE FROM service_state WHERE key='automatic'").run();
@@ -390,6 +428,18 @@ describe("one document", () => {
     expect(html).toContain('class="step step-done" id="entities"');
     expect(html).toContain('class="step step-next" id="write"');
   });
+  it("stays at the last step while the clean-up fails", async () => {
+    start();
+    fixture.fail = (url) => (url.pathname.endsWith("/bulk_edit/") ? respond({}, 403) : undefined);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const worker = new Worker(fixture.ctx);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await worker.tick();
+      if (jobs()[0]?.state === "retry_wait")
+        updateJob(fixture.db, jobs()[0]?.id ?? "", { next_attempt_at: null });
+    }
+    expect((await page("/dokumente/1")).html).toContain("Hängt bei „Schreiben“");
+  });
   it("can be opened before it was started, and is unknown without Paperless", async () => {
     oldArchive(1);
     await syncArchive(fixture.ctx);
@@ -419,7 +469,7 @@ describe("flow", () => {
     );
     expect(getJob(fixture.db, failed?.id ?? "")?.state).toBe("queued");
     expect((await post(`/laeufe/${failed?.id}/erneut`)).status).toBe(409);
-    expect((await post("/laeufe/nope/erneut")).status).toBe(400);
+    expect((await post("/laeufe/nope/erneut")).status).toBe(404);
   });
   it("puts values and errors into words", () => {
     const change = (values: Partial<Change>) =>
@@ -444,6 +494,8 @@ describe("flow", () => {
       "2 h 5 min",
     ]);
     expect(explain("LLM: HTTP 401").title).toBe("Das Lesemodell lehnt den Zugang ab");
+    // An old document has its former text back, so this is the only place that shows the checksum.
+    expect(explain("five attempts broke off. Checksum abc123").text).toContain("allow abc123");
     expect(explain("Something else").text).toBe("Technische Meldung: Something else");
   });
 });

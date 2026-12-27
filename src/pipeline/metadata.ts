@@ -200,6 +200,8 @@ export async function metadata(base: Context, job: Job) {
       lease_owner: null,
       lease_expires_at: null,
     });
+  // Before Mistral reads it. What somebody changes while the document waits is theirs.
+  rememberValues(ctx, doc, await ctx.paperless.catalog());
   if (!(await hasText(ctx, doc))) {
     // The queue wakes this job when the text is there, unless it has ended it already.
     if (getJob(ctx.db, job.id)?.state !== "running") return;
@@ -217,9 +219,7 @@ export async function metadata(base: Context, job: Job) {
   const save = () => updateJob(ctx.db, job.id, { response_json: json(progress) });
   save();
   if (!progress.choicesApplied) {
-    const catalog = await ctx.paperless.catalog();
-    rememberValues(ctx, doc, catalog);
-    await choose(ctx, doc, catalog, progress, save);
+    await choose(ctx, doc, await ctx.paperless.catalog(), progress, save);
     doc = await ctx.paperless.getDocument(job.doc_id);
   }
   // Read again, because the type or the sender may be new.
@@ -229,8 +229,10 @@ export async function metadata(base: Context, job: Job) {
   const values = await during(progress, save, "fields", () =>
     read(ctx, doc, catalog, { type, correspondent }, progress, save),
   );
-  await during(progress, save, "write", () => applyCandidates(ctx, doc.id, values));
-  refreshDocument(ctx, await ctx.paperless.getDocument(doc.id), type, correspondent);
-  await serviceTags(ctx, doc.id, "clean");
+  await during(progress, save, "write", async () => {
+    await applyCandidates(ctx, doc.id, values);
+    refreshDocument(ctx, await ctx.paperless.getDocument(doc.id), type, correspondent);
+    await serviceTags(ctx, doc.id, "clean");
+  });
   finish("done");
 }

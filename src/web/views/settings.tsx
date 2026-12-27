@@ -145,7 +145,9 @@ function linkResult({ job, report }: LinkRun) {
 }
 function Links({ config, runs }: { config: Config["documentLinks"]; runs: LinkRun[] }) {
   const last = runs.find(({ job }) => ["done", "failed"].includes(job.state));
-  const next = last && Date.parse(last.job.created_at) + config.intervalDays * DAY;
+  // A failed run is repeated the next day.
+  const days = last?.job.state === "failed" ? 1 : config.intervalDays;
+  const next = last && Date.parse(last.job.created_at) + days * DAY;
   if (!config.enabled)
     return (
       <p>

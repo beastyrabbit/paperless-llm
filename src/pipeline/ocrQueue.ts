@@ -1,8 +1,8 @@
-import { enqueue, type Job, updateJob } from "../db/store.js";
+import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
 import { id, json, NetworkError, now, parseJson } from "../util.js";
 import { serviceTags } from "./apply.js";
-import { isAutomatic, isOld, savedText, saveText } from "./archive.js";
+import { documentsWithSavedText, isAutomatic, isOld, savedText, saveText } from "./archive.js";
 import type { Context } from "./context.js";
 import { NOT_REQUESTED, ocrState } from "./ocrState.js";
 
@@ -66,39 +66,46 @@ async function queue(ctx: Context, doc: PaperlessDocument, requested: boolean) {
  */
 async function finish(ctx: Context, docId: number, state: "done" | "failed", reason: string) {
   await serviceTags(ctx, docId, state === "done" ? "clean" : "failed");
-  // Last, because from then on the text looks as if it could be used.
-  const text = savedText(ctx, docId);
-  if (text) await ctx.paperless.setText(docId, text);
-  saveText(ctx, docId);
   const ended = { lease_expires_at: null, next_attempt_at: null };
-  const ocr = enqueue(ctx.db, docId, "ocr", keyOf(docId), ctx.configHash);
-  updateJob(ctx.db, ocr.id, { ...ended, state: "done", last_error: NO_TEXT });
-  const waiting = ctx.db
-    .prepare(
-      "SELECT id FROM jobs WHERE doc_id=? AND stage='metadata' AND state IN ('queued','running','retry_wait')",
-    )
-    .pluck()
-    .all(docId) as string[];
-  // Without a job of its own the document would count as one nobody has worked on.
-  if (!waiting.length)
-    waiting.push(enqueue(ctx.db, docId, "metadata", `text:${id()}`, ctx.configHash).id);
-  for (const jobId of waiting) updateJob(ctx.db, jobId, { ...ended, state, last_error: reason });
+  ctx.db.transaction(() => {
+    const ocr = enqueue(ctx.db, docId, "ocr", keyOf(docId), ctx.configHash);
+    updateJob(ctx.db, ocr.id, { ...ended, state: "done", last_error: NO_TEXT });
+    const waiting = ctx.db
+      .prepare(`SELECT id FROM jobs WHERE doc_id=? AND ${ACTIVE}`)
+      .pluck()
+      .all(docId) as string[];
+    // Without a job of its own the document would count as one nobody has worked on.
+    if (!waiting.length)
+      waiting.push(enqueue(ctx.db, docId, "metadata", `text:${id()}`, ctx.configHash).id);
+    for (const jobId of waiting) updateJob(ctx.db, jobId, { ...ended, state, last_error: reason });
+  })();
+  // Last, because from then on the text looks as if it could be used.
+  await restoreText(ctx, docId);
 }
-/** True if somebody asked for this document, or if documents start by themselves. */
-const isWanted = (ctx: Context, docId: number) =>
-  isAutomatic(ctx) ||
-  ctx.db
-    .prepare(
-      "SELECT 1 FROM jobs WHERE doc_id=? AND stage='metadata' AND state IN ('queued','running','retry_wait')",
-    )
-    .get(docId) !== undefined;
+/** Puts the old text back, unless there is another one by now. Forgets it only when it is there. */
+async function restoreText(ctx: Context, docId: number) {
+  const text = savedText(ctx, docId);
+  const doc = text && (await ctx.paperless.findDocument(docId));
+  if (!doc) return;
+  if (ocrState(doc.content).state !== "ready") {
+    await ctx.paperless.setText(docId, text);
+    const { content } = await ctx.paperless.getDocument(docId);
+    if (ocrState(content).state !== "ready") throw new Error("Paperless did not store the text");
+  }
+  saveText(ctx, docId);
+}
+const ACTIVE = "stage='metadata' AND state IN ('queued','running','retry_wait')";
+/** True if somebody asked for this document, or if it is new and those start by themselves. */
+const isWanted = (ctx: Context, doc: PaperlessDocument) =>
+  (isAutomatic(ctx) && !isOld(ctx, doc)) ||
+  savedText(ctx, doc.id) !== undefined ||
+  ctx.db.prepare(`SELECT 1 FROM jobs WHERE doc_id=? AND ${ACTIVE}`).get(doc.id) !== undefined;
 /** Documents that show the plugin's marker, and those this queue still has open. */
 export async function waitingForText(ctx: Context) {
-  const found = await ctx.paperless.listDocuments({
+  const marked = await ctx.paperless.listDocuments({
     content__istartswith: "[OCR ",
     truncate_content: "true",
   });
-  const marked = found.filter(({ id }) => isWanted(ctx, id));
   const open = ctx.db
     .prepare("SELECT doc_id FROM jobs WHERE stage='ocr' AND state<>'done' LIMIT 1000")
     .all() as { doc_id: number }[];
@@ -135,7 +142,7 @@ function release(ctx: Context, job: Job) {
   saveText(ctx, job.doc_id);
   ctx.db
     .prepare(
-      "UPDATE jobs SET next_attempt_at=NULL,updated_at=? WHERE doc_id=? AND stage='metadata' AND state='retry_wait'",
+      "UPDATE jobs SET next_attempt_at=NULL,last_error=NULL,updated_at=? WHERE doc_id=? AND stage='metadata' AND state='retry_wait'",
     )
     .run(now(), job.doc_id);
 }
@@ -158,6 +165,11 @@ async function reprocess(ctx: Context, job: Job) {
 }
 const isDue = ({ state, next_attempt_at }: Job) =>
   state === "queued" || (state === "retry_wait" && (next_attempt_at ?? "") <= now());
+/** A document that is not listed may be in the trash. Its job ends when the archive is synced. */
+function setAside(ctx: Context, job: Job) {
+  if (job.state === "running" && (job.lease_expires_at ?? "") <= now())
+    updateJob(ctx.db, job.id, { state: "retry_wait", lease_expires_at: null });
+}
 /**
  * Keeps documents without text in the queue until Mistral has read them. The plugin in Paperless
  * reads and accounts for them. This only asks again, once an hour, for as long as it takes.
@@ -167,24 +179,41 @@ export async function tendOcrQueue(
   marked: PaperlessDocument[],
   requested: PaperlessDocument[],
 ) {
-  const waiting = new Map(
-    [...marked, ...requested]
-      .filter(({ content }) => ocrState(content).state !== "ready")
-      .map((doc) => [doc.id, doc]),
-  );
-  const wanted = new Set(requested.map((doc) => doc.id));
-  for (const doc of waiting.values())
+  const seen = new Map([...marked, ...requested].map((doc) => [doc.id, doc]));
+  const asked = new Set(requested.map((doc) => doc.id));
+  // Asked again each time, because the switch can be turned off while this runs.
+  const mayStart = (doc: PaperlessDocument) =>
+    isWanted(ctx, doc) || (isAutomatic(ctx) && asked.has(doc.id));
+  const lacksText = (docId: number) => {
+    const doc = seen.get(docId);
+    return doc !== undefined && ocrState(doc.content).state !== "ready" ? doc : undefined;
+  };
+  const guarded = async (action: () => Promise<void>) => {
     try {
-      await queue(ctx, doc, wanted.has(doc.id));
+      await action();
     } catch (error) {
       // One document that cannot be changed must not hold up the others.
       if (error instanceof NetworkError) throw error;
       console.error("Could not finish a document without text; will retry");
     }
+  };
+  for (const docId of documentsWithSavedText(ctx))
+    if (wasGivenUp(jobOf(ctx, docId))) await guarded(() => restoreText(ctx, docId));
+  for (const { id: docId } of seen.values()) {
+    const doc = lacksText(docId);
+    if (doc && mayStart(doc)) await guarded(() => queue(ctx, doc, asked.has(docId)));
+  }
   const jobs = ctx.db
     .prepare("SELECT * FROM jobs WHERE stage='ocr' AND state<>'done' ORDER BY next_attempt_at")
     .all() as Job[];
-  for (const job of jobs) if (!waiting.has(job.doc_id)) release(ctx, job);
-  const due = jobs.filter((job) => waiting.has(job.doc_id) && isDue(job));
-  for (const job of due.slice(0, PER_TICK)) await reprocess(ctx, job);
+  for (const job of jobs) {
+    if (!seen.has(job.doc_id)) setAside(ctx, job);
+    else if (!lacksText(job.doc_id)) release(ctx, job);
+  }
+  const due = jobs.filter((job) => lacksText(job.doc_id) && isDue(job));
+  for (const { id: jobId, doc_id } of due.slice(0, PER_TICK)) {
+    const doc = lacksText(doc_id);
+    const job = getJob(ctx.db, jobId);
+    if (doc && job && isDue(job) && mayStart(doc)) await reprocess(ctx, job);
+  }
 }

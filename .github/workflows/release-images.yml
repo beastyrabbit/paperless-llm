@@ -40,7 +40,8 @@ jobs:
         run: node --experimental-strip-types scripts/release/gate.mts
 
   images:
-    needs: gate
+    # The homelab deploys this image at once, so the plugin has to be there before.
+    needs: [gate, paperless]
     runs-on: arc-paperless-llm
     permissions:
       contents: read

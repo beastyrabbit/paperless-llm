@@ -13,8 +13,10 @@ the upgrade from 1.0.0:
 
 Turning it off takes back what has not begun. Running documents are finished.
 
-Set `PAPERLESS_MISTRAL_ON_REQUEST=true` in Paperless. Without it, the plugin sends every new
-document to Mistral during the import, whatever the switch says.
+The image with the plugin sets `PAPERLESS_MISTRAL_ON_REQUEST=true`. If you install the plugin
+in another way, set it yourself. Without it, the plugin sends every new document to Mistral
+during the import, whatever the switch says. The commands `calibrate` and `links` are started by
+hand and work in both positions.
 
 For a second run, use "Noch einmal durchlaufen lassen" on the page of the document.
 

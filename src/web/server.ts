@@ -33,7 +33,6 @@ import { OverviewPage } from "./views/overview.js";
 import { type ServiceState, SettingsPage } from "./views/settings.js";
 
 const positiveId = z.coerce.number().int().positive();
-const uuid = z.uuid();
 class ActionError extends Error {
   constructor(
     readonly status: ContentfulStatusCode,
@@ -119,7 +118,7 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
   const html = (c: HttpContext, page: unknown) => c.html(`<!doctype html>${page}`);
   const notice = (c: HttpContext) => c.req.query("meldung");
   const job = (c: HttpContext) => {
-    const found = getJob(ctx.db, uuid.parse(c.req.param("id")));
+    const found = getJob(ctx.db, c.req.param("id") ?? "");
     if (!found) throw new ActionError(404, "Diesen Lauf gibt es nicht mehr.");
     return found;
   };
@@ -166,19 +165,25 @@ export function createApp(ctx: Context, secrets: Secrets = {}) {
     const query = (c.req.query("q") ?? "").trim().slice(0, 200);
     const limit = z.coerce.number().int().min(1).max(5000).catch(50).parse(c.req.query("anzahl"));
     const open = c.req.query("stand") === "offen";
-    const list = (...standings: Standing[]) => runsOf(ctx, { standings, query, limit });
-    const runs = open
-      ? list("offen")
-      : [...list("fehler", "laeuft", "liest", "wartet"), ...list("fertig")];
-    // A search goes through the whole archive.
-    if (query && !open) runs.push(...list("offen"));
+    // Each group has its own limit, so that a long one cannot hide the others.
+    const groups: Standing[][] = open
+      ? [["offen"]]
+      : [
+          ["fehler"],
+          ["laeuft", "liest"],
+          ["wartet"],
+          ["fertig"],
+          ...(query ? [["offen"] as Standing[]] : []),
+        ];
+    const lists = groups.map((standings) => runsOf(ctx, { standings, query, limit }));
     return html(
       c,
       FlowPage({
         notice: notice(c),
         data: {
           shell: shellData(ctx),
-          runs,
+          runs: lists.flat(),
+          more: lists.some(({ length }) => length >= limit),
           today: finishedToday(ctx),
           filter: { open, query, limit },
         },

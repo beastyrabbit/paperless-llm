@@ -207,6 +207,17 @@ describe("sender", () => {
     await settle();
     expect(models()).toContain("fixture-check");
   });
+  it("does not take one legal form for another", async () => {
+    fixture = new Fixture();
+    const quoted = (name: string): ToolUse[] => [
+      ["search_senders", { query: name }],
+      ["answer", { decision: "new", id: null, name, quote: "Muster GmbH" }],
+    ];
+    fixture.sender = () => quoted("Muster AG");
+    expect(await settle({ content: "Muster GmbH" })).toBeNull();
+    fixture.sender = () => quoted("Muster GmbH");
+    expect(await settle({ content: "Muster GmbH" })).toMatchObject({ create: "Muster GmbH" });
+  });
   it("neither creates the owner nor a name the document does not show", async () => {
     fixture = new Fixture((config) => {
       config.owner.names = ["Erika Muster"];

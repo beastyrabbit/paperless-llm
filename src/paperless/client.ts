@@ -164,6 +164,10 @@ export class PaperlessClient {
       );
     return documents;
   }
+  /** Deleted documents that can still be restored. */
+  async listTrash() {
+    return (await this.all("/trash/", documentSchema)).map(({ id }) => id);
+  }
   /** Queues another OCR attempt. The answer does not say whether the attempt succeeds. */
   async reprocess(id: number) {
     await this.call("/documents/reprocess/", "POST", { documents: [id], remote_ocr: true });

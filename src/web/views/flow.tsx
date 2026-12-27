@@ -23,6 +23,8 @@ export interface FlowFilter {
 export interface FlowData {
   shell: Shell;
   runs: Run[];
+  /** At least one group is longer than what is shown. */
+  more: boolean;
   filter: FlowFilter;
   today: number;
 }
@@ -118,11 +120,6 @@ function Group({
           <Row key={run.doc.id} run={run} />
         ))}
       </ol>
-      {total > runs.length && (
-        <p class="quiet">
-          Gezeigt werden die ersten {runs.length}. Mit der Suche findest du jedes.
-        </p>
-      )}
     </section>
   );
 }
@@ -171,7 +168,6 @@ export function FlowPage({ data, notice }: { data: FlowData; notice?: string }) 
     })}`;
   const done = of("fertig");
   const moving = counts.laeuft + counts.liest + counts.wartet > 0;
-  const more = filter.open || searching ? runs.length : done.length;
   return (
     <Layout title="Ablauf" active="ablauf" shell={shell} notice={notice}>
       <div class="page-head">
@@ -256,7 +252,7 @@ export function FlowPage({ data, notice }: { data: FlowData; notice?: string }) 
             <RunList runs={done} wide={took} />
           </section>
         )}
-        {more >= filter.limit && (
+        {data.more && (
           <a class="btn" href={address(filter.limit + 50)}>
             Weitere 50 laden
           </a>

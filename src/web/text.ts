@@ -8,12 +8,13 @@ const format = (options: Intl.DateTimeFormatOptions) =>
 const day = format({ day: "2-digit", month: "2-digit", year: "numeric" });
 const time = format({ hour: "2-digit", minute: "2-digit" });
 
+/** Today for the reader, wherever the service runs. */
+export const isToday = (value: string) => day.format(new Date()) === day.format(new Date(value));
 export function dateText(value?: string | null, withTime = true) {
   const date = new Date(value ?? "");
   if (!value || Number.isNaN(date.getTime())) return "noch nie";
   if (!withTime) return day.format(date);
-  const today = day.format(new Date()) === day.format(date);
-  return `${today ? "heute" : day.format(date)}, ${time.format(date)}`;
+  return `${isToday(value) ? "heute" : day.format(date)}, ${time.format(date)}`;
 }
 /** 34 s, 4 min 12 s, 2 h 5 min */
 export function durationText(ms: number) {
@@ -111,6 +112,12 @@ export function explain(raw: string): { title: string; text: string } {
       title: `${service} antwortet nicht`,
       text: "Das Dokument wartet und wird von selbst weiter versucht.",
     };
+  const checksum = /Checksum (\w+)/.exec(raw)?.[1];
+  if (checksum)
+    return {
+      title: "Fünf Versuche sind abgebrochen",
+      text: `Mistral hat sie vielleicht trotzdem berechnet. Gib erst im Paperless-Container weitere Versuche frei: paperless-ocr-mistral allow ${checksum}. Versuche es danach hier noch einmal.`,
+    };
   const found = messages.find(([pattern]) => pattern.test(raw));
   return found
     ? { title: found[1], text: found[2] }
@@ -127,11 +134,7 @@ const messages: [RegExp, string, string][] = [
     "Das Seitenlimit für heute ist erreicht",
     "Weiter geht es nach Mitternacht (UTC), ganz von selbst.",
   ],
-  [
-    /attempts broke off/,
-    "Fünf Versuche sind abgebrochen",
-    "Mistral hat sie vielleicht trotzdem berechnet. Weitere Versuche musst du im Paperless-Container freigeben: paperless-ocr-mistral allow, dazu die Prüfsumme aus dem Text des Dokuments.",
-  ],
+  [/Waits for Mistral/, "Wartet auf den Text", "Mistral hat das Dokument noch nicht gelesen."],
   [
     /broke off/,
     "Die Verbindung zu Mistral ist abgebrochen",

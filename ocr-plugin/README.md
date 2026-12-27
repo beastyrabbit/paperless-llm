@@ -50,7 +50,7 @@ Two Paperless settings decide whether Tesseract can ever run:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PAPERLESS_MISTRAL_API_KEY` | none | Documents wait until a key is set. |
-| `PAPERLESS_MISTRAL_ON_REQUEST` | `false` | With `true` a new document is not sent during the import. It waits until paperless-llm, or "Reprocess" in Paperless, asks for it. |
+| `PAPERLESS_MISTRAL_ON_REQUEST` | `false` | With `true` a new document is not sent during the import. It waits until paperless-llm, or "Reprocess" in Paperless, asks for it. The image sets it to `true`; use `false` if you run it without paperless-llm. |
 | `PAPERLESS_MISTRAL_PAGES_PER_DAY` | `500` | Pages per UTC day. `0` sends nothing. |
 | `PAPERLESS_MISTRAL_TIMEOUT` | `300` | Seconds a single network operation may take. |
 | `PAPERLESS_MISTRAL_ENDPOINT` | `https://api.mistral.ai` | For a self-hosted service. |
@@ -79,7 +79,7 @@ Only requests that certainly were not processed are repeated right away: failed
 connections and HTTP 429, up to three times. After a timeout or a server error the
 pages may already be charged. The same holds for a result that Paperless could not
 save. These pages count towards the budget, and the next attempts wait 1, 6, 24 and 24 hours. After five such attempts the document is blocked. To
-allow it again, use the checksum from its text:
+allow it again, use the checksum from its text or from its page in paperless-llm:
 
 ```sh
 docker exec <container> paperless-ocr-mistral allow <checksum>

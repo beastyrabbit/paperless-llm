@@ -3,6 +3,8 @@ ARG PAPERLESS_VERSION=3.6.3
 FROM ghcr.io/paperless-ngx/paperless-ngx:${PAPERLESS_VERSION}
 # Paperless' own OCR engine never runs, not even if this plugin could not be loaded.
 ENV PAPERLESS_OCR_MODE=off
+# paperless-llm decides when a new document is sent to Mistral. Without it, set this to false.
+ENV PAPERLESS_MISTRAL_ON_REQUEST=true
 COPY . /opt/paperless-ocr-mistral
 RUN pip install --no-cache-dir --no-deps /opt/paperless-ocr-mistral \
     && cd /usr/src/paperless/src \

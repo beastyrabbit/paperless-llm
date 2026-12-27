@@ -1,10 +1,10 @@
 import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
-import { HttpError, id, json, NetworkError, now } from "../util.js";
+import { HttpError, id, json, NetworkError, now, parseJson } from "../util.js";
 import { serviceTags } from "./apply.js";
-import { BACKFILL, isAutomatic, mayReadMore, syncArchive, TAGGED } from "./archive.js";
+import { BACKFILL, isAutomatic, mayReadMore, NEW, syncArchive, TAGGED } from "./archive.js";
 import type { Context } from "./context.js";
-import { metadata, UnreadableText } from "./metadata.js";
+import { metadata, type Progress, UnreadableText } from "./metadata.js";
 import { tendOcrQueue, waitingForText } from "./ocrQueue.js";
 import { ocrState } from "./ocrState.js";
 
@@ -24,7 +24,11 @@ export function claim(ctx: Context, owner: string): Job | undefined {
   return ctx.db
     .transaction(() => {
       const old = `idempotency_key LIKE '${BACKFILL}%'`;
-      const allowed = mayReadMore(ctx) ? "" : `AND NOT (${old} AND state='queued')`;
+      const isRead =
+        "doc_id IN (SELECT doc_id FROM jobs WHERE stage='ocr' AND state='done' AND last_error IS NULL)";
+      const allowed = mayReadMore(ctx)
+        ? ""
+        : `AND NOT (${old} AND state='queued' AND NOT ${isRead})`;
       const job = ctx.db
         .prepare(
           `SELECT * FROM jobs WHERE stage='metadata' AND state IN ('queued','retry_wait') AND (next_attempt_at IS NULL OR next_attempt_at<=?) ${allowed} ORDER BY ${old},created_at LIMIT 1`,
@@ -46,7 +50,17 @@ export function retryJob(ctx: Context, jobId: string) {
   const job = getJob(ctx.db, jobId);
   if (!job || !["failed", "retry_wait"].includes(job.state))
     throw new Error("Job is not retryable");
+  const progress = parseJson<Progress>(job.response_json, {});
+  // From now on a person has asked for it, so turning off the automatic mode does not withdraw it.
+  ctx.db
+    .prepare(
+      `UPDATE jobs SET idempotency_key='pick:'||id WHERE doc_id=? AND state<>'done'
+        AND (idempotency_key LIKE '${NEW}%' OR idempotency_key LIKE '${TAGGED}%')`,
+    )
+    .run(job.doc_id);
   updateJob(ctx.db, jobId, {
+    // A verdict that the text is unreadable would otherwise be repeated without looking again.
+    ...(progress.decisions?.readable === false && { response_json: null }),
     state: "queued",
     attempts: 0,
     failures: 0,

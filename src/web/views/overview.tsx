@@ -206,7 +206,7 @@ function Automatic({ shell, heldBack }: { shell: Shell; heldBack: number }) {
         name="an"
         value="ja"
         strong
-        confirm={`Automatik einschalten? Neue Dokumente gehen dann von selbst an Mistral, Gemini und GPT, und die Felder werden in Paperless geschrieben.${heldBack ? ` ${held} und starten sofort.` : ""}`}
+        confirm={`Automatik einschalten? Neue Dokumente gehen dann von selbst an Mistral, Gemini und GPT, und die Felder werden in Paperless geschrieben.${heldBack ? ` ${count(heldBack, "neues Dokument startet", "neue Dokumente starten")} sofort.` : ""}`}
       >
         Automatik einschalten
       </Action>
@@ -267,7 +267,9 @@ function OldDocuments({ shell, batch }: { shell: Shell; batch?: Batch }) {
       ) : (
         open > 0 && (
           <>
-            <p class="quiet">Neueste zuerst. Mistral liest jedes neu und berechnet jede Seite.</p>
+            <p class="quiet">
+              Neueste zuerst. Mistral liest, was es noch nicht kennt, und berechnet jede Seite.
+            </p>
             <div class="row">
               <Action to="/offene/starten" name="anzahl" value={Math.min(open, 10)} strong>
                 Nächste {Math.min(open, 10)} starten
@@ -277,7 +279,7 @@ function OldDocuments({ shell, batch }: { shell: Shell; batch?: Batch }) {
                   to="/offene/starten"
                   name="anzahl"
                   value={open}
-                  confirm={`Wirklich alle ${open} Dokumente starten? Mistral liest jedes neu und berechnet jede Seite. Vorhandene falsche Werte werden korrigiert.`}
+                  confirm={`Wirklich alle ${open} Dokumente starten? Mistral liest, was es noch nicht kennt, und berechnet jede Seite. Vorhandene falsche Werte werden korrigiert.`}
                 >
                   Alle {open} starten
                 </Action>

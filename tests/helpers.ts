@@ -102,6 +102,7 @@ export class Fixture {
       },
     ],
   };
+  readonly trash = new Map<number, PaperlessDocument>();
   readonly calls: { url: URL; method: string; body: unknown }[] = [];
   readonly pendingTasks = new Map<string, () => void>();
   private nextTaskId = 1;
@@ -183,6 +184,7 @@ export class Fixture {
       });
       return respond({ result: "OK", task_id: taskId });
     }
+    if (path === "/trash/") return list([...this.trash.values()]);
     if (path === "/documents/reprocess/") return respond({ result: "OK" });
     if (path === "/documents/") {
       let rows = [...this.docs.values()];

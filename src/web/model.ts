@@ -13,6 +13,7 @@ import type { Context } from "../pipeline/context.js";
 import type { Progress } from "../pipeline/metadata.js";
 import type { OcrTimes } from "../pipeline/ocrQueue.js";
 import { parseJson } from "../util.js";
+import { isToday } from "./text.js";
 
 export interface Shell {
   counts: Record<Standing, number>;
@@ -107,7 +108,8 @@ export function runOf(ctx: Context, doc: ArchiveDocument): Run {
   const progress = parseJson<Progress>(job?.response_json ?? null, {});
   const { asked, read } = parseJson<OcrTimes>(ocr?.response_json ?? null, {});
   const times = { ...progress.times, text: { start: asked, end: read } };
-  const position = Math.min(positionOf(doc.standing, times, ocr), ARRIVED);
+  const last = doc.standing === "fertig" ? ARRIVED : steps.length;
+  const position = Math.min(positionOf(doc.standing, times, ocr), last);
   const step = steps[position - 1]?.key;
   const waiting = doc.standing === "wartet";
   const cause = waiting && ocr && ocr.state !== "done" ? ocr : job;
@@ -160,15 +162,13 @@ export const linkRuns = (ctx: Context, limit: number): LinkRun[] =>
     report: parseJson<LinkReport | undefined>(job.response_json, undefined),
   }));
 export function finishedToday(ctx: Context) {
-  // The day of the reader, not the one in UTC.
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  return ctx.db
+  const recent = ctx.db
     .prepare(
-      "SELECT count(DISTINCT doc_id) FROM jobs WHERE stage='metadata' AND state='done' AND updated_at>=?",
+      "SELECT max(updated_at) FROM jobs WHERE stage='metadata' AND state='done' AND updated_at>=? GROUP BY doc_id",
     )
     .pluck()
-    .get(start.toISOString()) as number;
+    .all(new Date(Date.now() - 86_400_000).toISOString()) as string[];
+  return recent.filter(isToday).length;
 }
 /** The reason most documents wait for. */
 export function mainTrouble(ctx: Context) {

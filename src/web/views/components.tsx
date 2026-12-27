@@ -119,7 +119,7 @@ export function Live({
         "hx-trigger": `every ${every}s`,
         "hx-select": "#live",
         "hx-swap": "outerHTML",
-        ...(also && { "hx-select-oob": also }),
+        "hx-select-oob": ["#top-state", "#open-count", also].filter(Boolean).join(","),
       }
     : {};
   return (
