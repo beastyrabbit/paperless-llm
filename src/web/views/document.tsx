@@ -101,7 +101,7 @@ function ChoiceResult({ run }: { run: Run }) {
       </Value>
       {others.map((choice) => (
         <Value key={choice.field} name={fieldName(choice.field)}>
-          <b>{String(choice.checks?.displayValue ?? valueText(choice.value, choice.field))}</b>
+          <b>{valueText(choice.checks?.displayValue ?? choice.value, choice.field)}</b>
           <p class="how">{percent(choice.confidence ?? 0)} sicher</p>
         </Value>
       ))}
@@ -383,16 +383,14 @@ function Head({ run, written, shell }: DocumentData) {
   const moving = ["laeuft", "liest", "wartet"].includes(standing);
   const { now, more } = situation(run);
   const retry = (ocr?.state === "retry_wait" ? ocr : job)?.id;
-  const state =
-    standing === "fertig"
-      ? `Fertig, ${dateText(job?.updated_at)}`
-      : standing === "offen"
-        ? "Noch nicht gestartet"
-        : now;
+  const idle: Partial<Record<typeof standing, string>> = {
+    fertig: `Fertig, ${dateText(job?.updated_at)}`,
+    offen: "Noch nicht gestartet",
+  };
   return (
     <div class="doc-head">
       <div>
-        <p class={`doc-state doc-${standing}`}>{state}</p>
+        <p class={`doc-state doc-${standing}`}>{idle[standing] ?? now}</p>
         <h1>{titleOf(run)}</h1>
         <p class="quiet">
           Nr. {doc.id}, in Paperless seit {dateText(doc.added, false)}

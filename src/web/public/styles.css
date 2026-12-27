@@ -675,12 +675,16 @@
     padding-bottom: 24px;
     border-bottom: 1px solid var(--line);
   }
+  .single .row {
+    align-items: flex-end;
+  }
   .single label {
-    display: block;
-    margin-bottom: 8px;
+    flex: 1 1 240px;
   }
   .single input {
-    flex: 1 1 240px;
+    display: block;
+    width: 100%;
+    margin-top: 8px;
   }
   .old-number b {
     margin-right: 4px;
@@ -1330,9 +1334,11 @@
     .search {
       width: 100%;
     }
-    .search input {
+    .search label {
       flex: 1;
-      width: auto;
+    }
+    .search input {
+      width: 100%;
     }
     .chip {
       min-height: 44px;

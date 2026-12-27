@@ -41,7 +41,7 @@ export function Message({
   children: Child;
 }) {
   return (
-    <section class={`message message-${kind}`} role={kind === "error" ? "alert" : "status"}>
+    <section class={`message message-${kind}`} role={kind === "error" ? "alert" : undefined}>
       <Icon name={kind === "error" ? "warning" : "check"} />
       <div>
         <h2>{title}</h2>

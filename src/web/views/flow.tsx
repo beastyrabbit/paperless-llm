@@ -174,16 +174,15 @@ export function FlowPage({ data, notice }: { data: FlowData; notice?: string }) 
         <h1>Ablauf</h1>
         <form class="search" method="get" action="/ablauf">
           {filter.open && <input type="hidden" name="stand" value="offen" />}
-          <label class="hidden" for="suche">
-            Dokument suchen
+          <label>
+            <span class="hidden">Dokument suchen</span>
+            <input
+              type="search"
+              name="q"
+              value={filter.query}
+              placeholder="Nummer, Titel oder Absender"
+            />
           </label>
-          <input
-            id="suche"
-            type="search"
-            name="q"
-            value={filter.query}
-            placeholder="Nummer, Titel oder Absender"
-          />
           <button class="btn" type="submit">
             Suchen
           </button>

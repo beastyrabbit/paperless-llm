@@ -70,8 +70,9 @@ function Line({ data, down }: { data: Overview; down: string[] }) {
   const all = [...stuck, ...moving];
   const waiting = moving.filter(({ position }) => position === 0);
   const beyond = moving.filter(({ doc, position }) => doc.standing === "wartet" && position > 0);
-  const [active] = moving.filter(({ doc }) => doc.standing === "laeuft");
+  const active = moving.find(({ doc }) => doc.standing === "laeuft");
   const working = counts.laeuft + counts.liest;
+  const reading = working ? "Mistral liest" : "gerade ist Ruhe";
   const reason = data.trouble && explain(data.trouble.reason).title;
   return (
     <section class="line" aria-label="Der Ablauf mit allen Dokumenten">
@@ -89,11 +90,7 @@ function Line({ data, down }: { data: Overview; down: string[] }) {
         name="in Arbeit"
         href="/ablauf#arbeit"
       >
-        {active
-          ? `Nr. ${active.doc.id} läuft gerade durch Schritt ${active.position}`
-          : working
-            ? "Mistral liest"
-            : "gerade ist Ruhe"}
+        {active ? `Nr. ${active.doc.id} läuft gerade durch Schritt ${active.position}` : reading}
       </Zone>
       <Zone
         look={counts.fehler ? "stuck" : "calm"}
@@ -192,6 +189,9 @@ function Automatic({ shell, heldBack }: { shell: Shell; heldBack: number }) {
       </section>
     );
   const held = count(heldBack, "neues Dokument wartet", "neue Dokumente warten");
+  const starts = count(heldBack, "neues Dokument startet", "neue Dokumente starten");
+  const question =
+    "Automatik einschalten? Neue Dokumente gehen dann von selbst an Mistral, Gemini und GPT, und die Felder werden in Paperless geschrieben.";
   return (
     <section class="switch" aria-labelledby="automatik">
       <div>
@@ -206,7 +206,7 @@ function Automatic({ shell, heldBack }: { shell: Shell; heldBack: number }) {
         name="an"
         value="ja"
         strong
-        confirm={`Automatik einschalten? Neue Dokumente gehen dann von selbst an Mistral, Gemini und GPT, und die Felder werden in Paperless geschrieben.${heldBack ? ` ${count(heldBack, "neues Dokument startet", "neue Dokumente starten")} sofort.` : ""}`}
+        confirm={heldBack ? `${question} ${starts} sofort.` : question}
       >
         Automatik einschalten
       </Action>
@@ -337,15 +337,17 @@ export function OverviewPage({ data, batch, polling, down, notice }: OverviewPro
         <section aria-labelledby="starten">
           <h2 id="starten">Starten</h2>
           <form class="single" method="post" action="/dokumente/bearbeiten">
-            <label for="nummer">Ein bestimmtes Dokument</label>
             <div class="row">
-              <input
-                id="nummer"
-                name="nummer"
-                required
-                autocomplete="off"
-                placeholder="Nummer oder Adresse aus Paperless"
-              />
+              <label>
+                Ein bestimmtes Dokument
+                <input
+                  id="nummer"
+                  name="nummer"
+                  required
+                  autocomplete="off"
+                  placeholder="Nummer oder Adresse aus Paperless"
+                />
+              </label>
               <button class="btn btn-strong" type="submit">
                 Starten
               </button>

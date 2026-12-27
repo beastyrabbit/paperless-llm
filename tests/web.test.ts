@@ -526,9 +526,9 @@ describe("flow", () => {
     expect(newText(created)).toBe("Neu");
     expect(wasCreated(created)).toBe(true);
     expect(previousText(created)).toBeUndefined();
-    expect(previousText(change({ field_name: "tag:x", original_value_json: "false" }))).toBe(
-      undefined,
-    );
+    expect(
+      previousText(change({ field_name: "tag:x", original_value_json: "false" })),
+    ).toBeUndefined();
     expect([34_000, 252_000, 7_500_000].map(durationText)).toEqual([
       "34 s",
       "4 min 12 s",

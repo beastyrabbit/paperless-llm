@@ -483,7 +483,7 @@ describe("old documents", () => {
     expect(processOne(fixture.ctx, 1)).toBe(true);
     await worker.tick();
     await worker.tick();
-    expect(reprocessed().filter((id) => id === 1).length).toBe(before + 1);
+    expect(reprocessed().filter((id) => id === 1)).toHaveLength(before + 1);
     read(1);
     await worker.tick();
     expect(jobs().filter(({ doc_id }) => doc_id === 1)).toMatchObject([{ state: "done" }]);
