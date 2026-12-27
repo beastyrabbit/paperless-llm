@@ -34,10 +34,9 @@ function compare(
 /** Tags and choice fields that are set in Paperless and that the model is asked about. */
 function assigned(ctx: Context, doc: PaperlessDocument, catalog: Catalog) {
   const { requested, review, failed, ignore } = ctx.config.tags;
-  const skipped = [requested, review, failed, ...ignore];
+  const skipped = new Set([requested, review, failed, ...ignore]);
   const tags = catalog.tags.filter(
-    ({ id, name, is_inbox_tag }) =>
-      doc.tags.includes(id) && !is_inbox_tag && !skipped.includes(name),
+    ({ id, name, is_inbox_tag }) => doc.tags.includes(id) && !is_inbox_tag && !skipped.has(name),
   );
   // Fields limited to a type are not asked about, because the model does not see the type.
   const fields = customFields(ctx.config, catalog).filter(
