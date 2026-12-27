@@ -339,7 +339,7 @@ export function OverviewPage({ data, batch, polling, down, notice }: OverviewPro
           <form class="single" method="post" action="/dokumente/bearbeiten">
             <div class="row">
               <label>
-                Ein bestimmtes Dokument
+                <span>Ein bestimmtes Dokument</span>
                 <input
                   id="nummer"
                   name="nummer"
