@@ -1,6 +1,6 @@
 import { enqueue, getJob, type Job, updateJob } from "../db/store.js";
 import type { PaperlessDocument } from "../paperless/client.js";
-import { HttpError, id, json, NetworkError, now, parseJson } from "../util.js";
+import { HttpError, id, json, NetworkError, now, parseJson, safeMessage } from "../util.js";
 import { serviceTags } from "./apply.js";
 import {
   BACKFILL,
@@ -145,7 +145,7 @@ export class Worker {
       lease_owner: null,
       lease_expires_at: null,
       next_attempt_at: retry ? new Date(Date.now() + wait).toISOString() : null,
-      last_error: error instanceof Error ? error.message.slice(0, 300) : "Processing failed",
+      last_error: safeMessage(error, "Processing failed"),
       tag_left: retry ? 0 : 1,
     });
     if (!retry) await this.markFailed(job);

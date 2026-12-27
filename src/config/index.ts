@@ -56,7 +56,8 @@ export function parseConfig(value: unknown) {
 /** The message of the parser quotes the line, which may hold a password. */
 function readYaml(text: string): unknown {
   try {
-    return parse(text);
+    // Warnings would quote it as well.
+    return parse(text, { logLevel: "error" });
   } catch (error) {
     const line = error instanceof YAMLParseError ? error.linePos?.[0].line : undefined;
     throw new Error(`the configuration is not valid YAML${line ? `, see line ${line}` : ""}`);

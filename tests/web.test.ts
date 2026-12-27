@@ -537,6 +537,7 @@ describe("flow", () => {
     expect(explain("LLM: HTTP 401").title).toBe("Das Lesemodell lehnt den Zugang ab");
     // An old document has its former text back, so this is the only place that shows the checksum.
     expect(explain("five attempts broke off. Checksum abc123").text).toContain("allow abc123");
+    expect(explain("Decision: the answer is not JSON").title).toContain("keine brauchbare Antwort");
     expect(explain("Something else").text).toBe("Technische Meldung: Something else");
   });
 });

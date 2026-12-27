@@ -4,7 +4,7 @@ import type { Catalog, PaperlessDocument } from "../paperless/client.js";
 import { applyChanges } from "../pipeline/apply.js";
 import { isAutomatic } from "../pipeline/archive.js";
 import type { Context } from "../pipeline/context.js";
-import { id, json, now } from "../util.js";
+import { id, json, now, safeMessage } from "../util.js";
 import { type LinkPair, type LinkRule, matchLinks } from "./match.js";
 
 export interface LinkReport {
@@ -248,7 +248,7 @@ export class LinkJob {
     } catch (error) {
       finish({
         state: "failed",
-        last_error: error instanceof Error ? error.message : "The link run failed",
+        last_error: safeMessage(error, "The link run failed"),
       });
     } finally {
       clearInterval(heartbeat);

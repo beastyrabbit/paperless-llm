@@ -332,6 +332,12 @@ describe("outages and retries", () => {
     fixture.fail = failing("Secret text of the document");
     await worker.tick();
     expect(jobs()[0]?.last_error).toBe("Decision: the answer is not JSON");
+    const answers = { "Secret text": { type: "noul", noul: 2 } };
+    fixture.fail = failing(JSON.stringify({ model: "m", answers }));
+    runNow(jobs()[0]);
+    await worker.tick();
+    expect(jobs()[0]).toMatchObject({ failures: 2 });
+    expect(jobs()[0]?.last_error).toContain("another form than expected");
   });
   it("does not count outages as useless answers", async () => {
     setup();
