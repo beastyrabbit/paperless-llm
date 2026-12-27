@@ -563,11 +563,17 @@ describe("settings", () => {
 describe("command line", () => {
   it("compares decisions with existing metadata without writing", async () => {
     start();
-    fixture.docs.set(1, document(1, { document_type: 2, tags: [99, 20] }));
+    const custom_fields = [{ field: 105, value: "option-a" }];
+    fixture.docs.set(1, document(1, { document_type: 2, tags: [99, 20], custom_fields }));
     expect(await runCommand(["calibrate"], fixture.ctx)).toMatchObject({
       documents: 1,
       usage: { calls: 1, inputTokens: 100, outputTokens: 10 },
-      fields: { document_type: { known: 1, sure: 1, right: 1, precision: 1 } },
+      fields: {
+        document_type: { known: 1, sure: 1, right: 1, precision: 1 },
+        "custom:category": { known: 1, sure: 1, right: 1 },
+        // The model was not sure, although Paperless has the tag.
+        "tag:finance": { known: 1, sure: 0, precision: null },
+      },
     });
     expect(
       fixture.calls.every(({ url, method }) => method === "GET" || url.host !== "paperless.test"),

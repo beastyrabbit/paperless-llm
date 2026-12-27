@@ -134,6 +134,10 @@ describe("link run", () => {
     if (doc) doc.custom_fields = [];
     expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0, rejected: 0 });
     expect(links(2)).toBeUndefined();
+    // Not even under another name of the field.
+    for (const field of fixture.catalog.custom_fields) if (field.id === 200) field.name = "Neu";
+    fixture.ctx.config.documentLinks.fields = { Neu: rule };
+    expect(await linkDocuments(fixture.ctx)).toMatchObject({ linked: 0, rejected: 0 });
     expect(fixture.asked("document_link")).toHaveLength(1);
   });
   it("finishes a link whose write failed in the previous run", async () => {

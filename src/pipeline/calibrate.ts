@@ -1,7 +1,8 @@
-import type { PaperlessDocument } from "../paperless/client.js";
+import type { Catalog, PaperlessDocument } from "../paperless/client.js";
 import { fieldValue } from "./apply.js";
 import type { Candidate, Context } from "./context.js";
 import { decide } from "./decide.js";
+import { customFields } from "./fields.js";
 import { ocrState } from "./ocrState.js";
 
 interface Row {
@@ -19,8 +20,9 @@ function compare(
   doc: PaperlessDocument,
   field: string,
   found?: Candidate,
+  checks = found?.checks,
 ) {
-  const known = fieldValue(doc, field, found?.checks);
+  const known = fieldValue(doc, field, checks);
   if (known === null) return;
   rows[field] ??= { known: 0, sure: 0, right: 0 };
   const row = rows[field];
@@ -28,6 +30,27 @@ function compare(
   if (!found) return;
   row.sure++;
   if (found.value === known) row.right++;
+}
+/** Tags and choice fields that are set in Paperless and that the model is asked about. */
+function assigned(ctx: Context, doc: PaperlessDocument, catalog: Catalog) {
+  const { requested, review, failed, ignore } = ctx.config.tags;
+  const skipped = [requested, review, failed, ...ignore];
+  const tags = catalog.tags.filter(
+    ({ id, name, is_inbox_tag }) =>
+      doc.tags.includes(id) && !is_inbox_tag && !skipped.includes(name),
+  );
+  // Fields limited to a type are not asked about, because the model does not see the type.
+  const fields = customFields(ctx.config, catalog).filter(
+    ({ id, data_type }) =>
+      ["select", "boolean"].includes(data_type ?? "") &&
+      doc.custom_fields.some(
+        ({ field, value }) => field === id && value != null && value !== false,
+      ),
+  );
+  return [
+    ...tags.map(({ id, name }) => ({ field: `tag:${name}`, checks: { tagId: id } })),
+    ...fields.map(({ id, name }) => ({ field: `custom:${name}`, checks: { customFieldId: id } })),
+  ];
 }
 /** Compares the decision model with the metadata in Paperless. Writes nothing. */
 export async function calibrate(ctx: Context) {
@@ -60,8 +83,12 @@ export async function calibrate(ctx: Context) {
       path,
       fields.find(({ field }) => field === path),
     );
-    for (const found of fields)
-      if (/^(tag|custom):/.test(found.field)) compare(rows, doc, found.field, found);
+    const choices = fields.filter(({ field }) => /^(tag|custom):/.test(field));
+    for (const found of choices) compare(rows, doc, found.field, found);
+    // What Paperless has and the model was not sure enough about.
+    for (const { field, checks } of assigned(ctx, doc, catalog))
+      if (!choices.some((found) => found.field === field))
+        compare(rows, doc, field, undefined, checks);
   }
   return {
     documents: documents.length,

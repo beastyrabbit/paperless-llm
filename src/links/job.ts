@@ -55,22 +55,24 @@ function busyDocuments(ctx: Context, documents: PaperlessDocument[], requested?:
 /** Groups the pairs that are neither linked nor decided yet by the document that gets the link. */
 function openPairs(
   ctx: Context,
-  { name, linkField }: Rule,
+  { linkField }: Rule,
   pairs: LinkPair[],
   free: Map<number, PaperlessDocument>,
 ) {
-  // Covers rejected links and links that someone removed after this job had added them.
+  // Covers rejected links and links that someone removed after this job had added them. By the id
+  // of the field, because it can be renamed.
   const decided = ctx.db.prepare(
-    "SELECT 1 FROM changes WHERE (doc_id=? AND field_name=?) OR (doc_id=? AND field_name=?)",
+    `SELECT 1 FROM changes WHERE field_name LIKE 'link:%' AND json_extract(check_results_json,'$.customFieldId')=@field
+      AND (doc_id=@doc AND json_extract(check_results_json,'$.linkTarget')=@target
+        OR doc_id=@target AND json_extract(check_results_json,'$.linkTarget')=@doc)`,
   );
-  const field = (other: number) => `link:${name}:${other}`;
   const isOpen = (pair: LinkPair) => {
     const doc = free.get(pair.doc);
     const target = free.get(pair.target);
     if (!doc || !target) return false;
     const linked =
       linkIds(doc, linkField).includes(target.id) || linkIds(target, linkField).includes(doc.id);
-    return !linked && !decided.get(doc.id, field(target.id), target.id, field(doc.id));
+    return !linked && !decided.get({ field: linkField, doc: doc.id, target: target.id });
   };
   return Map.groupBy(pairs.filter(isOpen), ({ doc }) => doc);
 }
