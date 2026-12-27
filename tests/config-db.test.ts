@@ -77,6 +77,13 @@ describe("configuration", () => {
     expect(() => parseConfig({ ...legacy, decision: undefined })).toThrow("configure decision");
     expect(() => parseConfig({ ...raw, decision: undefined })).toThrow("decision");
   });
+  it("does not quote the configuration when it is no valid YAML", () => {
+    const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");
+    writeFileSync(path, 'paperless:\n  url: "http://user:hidden@paperless.test\n');
+    const load = () => loadConfig({ PAPERLESS_LLM_CONFIG: path, PAPERLESS_TOKEN: "fixture" });
+    expect(load).toThrow("not valid YAML, see line");
+    expect(load).not.toThrow("hidden");
+  });
   it("never uses the key of the former provider", () => {
     const path = join(mkdtempSync(join(tmpdir(), "paperless-config-")), "config.yaml");
     writeFileSync(path, readFileSync("config.example.yaml"));

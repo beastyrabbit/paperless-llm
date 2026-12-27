@@ -317,6 +317,22 @@ describe("outages and retries", () => {
     await worker.tick();
     expect(doc()).toMatchObject({ title: "Neu", tags: [99] });
   });
+  it("neither counts a broken connection nor stores what a service answered", async () => {
+    setup();
+    const failing = (body: BodyInit) => (url: URL) =>
+      url.host === "decision.test" ? new Response(body, { status: 200 }) : undefined;
+    const broken = () =>
+      new ReadableStream({ start: (stream) => stream.error(new DOMException("", "TimeoutError")) });
+    fixture.fail = (url) => failing(broken())(url);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await worker.tick();
+      runNow(jobs()[0]);
+    }
+    expect(jobs()).toMatchObject([{ state: "retry_wait", failures: 0 }]);
+    fixture.fail = failing("Secret text of the document");
+    await worker.tick();
+    expect(jobs()[0]?.last_error).toBe("Decision: the answer is not JSON");
+  });
   it("does not count outages as useless answers", async () => {
     setup();
     fixture.fail = (url) => (url.host === "cloud.test" ? respond({}, 503) : undefined);

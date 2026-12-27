@@ -157,7 +157,7 @@ async function main() {
   });
   const message =
     result === "deployed"
-      ? "Flux deployment verified: both image versions and revisions match; /ablauf passed."
+      ? "Flux deployment of the service verified: version and revision match; /ablauf passed. The Paperless image is not checked here."
       : "Superseded: a newer version is already serving. This release was not verified as deployed.";
   console.log(message);
   if (process.env.GITHUB_STEP_SUMMARY)

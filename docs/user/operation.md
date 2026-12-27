@@ -139,6 +139,10 @@ shows the last runs and starts one. A failed run is repeated after one day. Try 
 Install the plugin in Paperless as well. Without it, nothing reads new documents with
 Mistral.
 
+- `llmRouting` for single document types is gone. Every document you start or that starts by
+  itself goes to the model under `llm.defaultProvider`, also if its type used to be `local` or
+  `none`. To keep documents away from the cloud language model, set
+  `defaultProvider: local`. Mistral and the decision model still receive them.
 - `documentTypes` stops startup if it is not empty. All Paperless fields are filled
   now. Move descriptions and restrictions to `fields`.
 - `stagingMode: document` stops startup, because ignoring it would write fields that

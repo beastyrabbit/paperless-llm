@@ -33,12 +33,14 @@ function resolveRules(ctx: Context, catalog: Catalog): Rule[] {
     if (type && field.data_type !== type) throw new Error(`${name} is not a ${type} field`);
     return field.id;
   };
-  return Object.entries(ctx.config.documentLinks.fields).map(([name, rule]) => ({
-    name,
-    rule,
-    linkField: fieldId(name, "documentlink"),
-    matchFields: rule.matchFields.map((field) => fieldId(field)),
-  }));
+  return Object.entries(ctx.config.documentLinks.fields)
+    .filter(([name]) => !ctx.config.fields[name]?.ignore)
+    .map(([name, rule]) => ({
+      name,
+      rule,
+      linkField: fieldId(name, "documentlink"),
+      matchFields: rule.matchFields.map((field) => fieldId(field)),
+    }));
 }
 /** The metadata worker owns these documents right now. The next run picks them up. */
 function busyDocuments(ctx: Context, documents: PaperlessDocument[], requested?: number) {
@@ -123,7 +125,7 @@ export async function linkDocuments(ctx: Context, dryRun = false): Promise<LinkR
   const requested = catalog.tags.find(({ name }) => name === ctx.config.tags.requested)?.id;
   const busy = busyDocuments(ctx, documents, requested);
   const free = new Map(documents.filter(({ id }) => !busy.has(id)).map((doc) => [doc.id, doc]));
-  if (!dryRun) report.linked += await resumeLinks(ctx, free);
+  if (!dryRun) report.linked += await resumeLinks(ctx, rules, free);
   for (const rule of rules) {
     const matches = await matchLinks(documents, rule.matchFields, rule.rule);
     report.tooCommon += matches.tooCommon;
@@ -155,13 +157,19 @@ async function writeLinks(
   return accepted.length ? applyChanges(ctx, docId, accepted) : 0;
 }
 
-/** Finishes links that a failed run had recorded but not confirmed. */
-async function resumeLinks(ctx: Context, free: Map<number, PaperlessDocument>): Promise<number> {
+/** Finishes links that a failed run had recorded but not confirmed, where the rule still exists. */
+async function resumeLinks(
+  ctx: Context,
+  rules: Rule[],
+  free: Map<number, PaperlessDocument>,
+): Promise<number> {
+  const fields = rules.map(({ linkField }) => linkField);
   const recorded = ctx.db
     .prepare(
-      "SELECT * FROM changes WHERE field_name LIKE 'link:%' AND status IN ('staged','failed') ORDER BY rowid",
+      `SELECT * FROM changes WHERE field_name LIKE 'link:%' AND status IN ('staged','failed')
+        AND json_extract(check_results_json,'$.customFieldId') IN (SELECT value FROM json_each(?)) ORDER BY rowid`,
     )
-    .all() as Change[];
+    .all(json(fields)) as Change[];
   const unfinished = Map.groupBy(
     recorded.filter(
       ({ doc_id, field_name }) =>

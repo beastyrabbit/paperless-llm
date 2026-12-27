@@ -64,7 +64,19 @@ export async function fetchJson(
     throw new HttpError(response.status, service);
   }
   if (response.status === 204) return null;
-  return response.json();
+  let body: string;
+  try {
+    body = await response.text();
+  } catch {
+    noteHealth(service, false);
+    throw new NetworkError(service);
+  }
+  try {
+    return JSON.parse(body);
+  } catch {
+    // The message of the parser quotes the answer.
+    throw new Error(`${service}: the answer is not JSON`);
+  }
 }
 
 export function endpoint(base: string, path: string): string {
