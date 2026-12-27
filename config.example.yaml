@@ -1,66 +1,60 @@
-# Copy to config.yaml and review the cutoff before enabling OCR.
-# Credentials belong in the environment.
+# Copy to config.yaml. Credentials belong in the environment.
 paperless:
   url: http://paperless:8000
   externalUrl: https://paperless.example.org
   requestTimeoutMs: 30000
-ocr:
-  enabled: false
-  notBefore: "2099-01-01"
-  maxPagesPerDay: 100
-  mistralApiBaseUrl: https://api.mistral.ai
-  mistralModel: mistral-ocr-latest
-  versionMode: in_place
-  allowAutoRetryUncertain: false
-jev:
-  apiBaseUrl: https://api.typesafe.ai/v1/systemone
-  model: jev-latest
-  shortlistLimit: 50
+# Chooses among existing types, tags, paths and options.
+decision:
+  url: https://openrouter.ai/api/v1/decisions
+  model: google/gemini-decision-2
+  # How sure the model must be before a value is written. Check them with `calibrate`.
   thresholds:
     documentType: 0.9
-    correspondent: 0.9
+    storagePath: 0.9
     tag: 0.9
     customField: 0.9
     semanticCheck: 0.9
-    consolidation: 0.98
 llm:
   defaultProvider: cloud
   cloud:
     baseUrl: https://api.openai.com/v1
-    model: gpt-4.1
+    # Reads the documents and searches the sender. A small model is enough.
+    model: gpt-6.1-terra
+    # Decides about new types and senders, corrections and doubtful values.
+    checkModel: gpt-6.3-astra
   local:
     baseUrl: http://aibox:8080/v1
     model: local-model
   maxJsonRepairRetries: 1
 tags:
   requested: ai:requested
-  review: ai:review
   failed: ai:failed
+  # What a tag means, for tags whose name does not say it.
   curated:
     finance: Financial and banking documents
-stagingMode: dependency_aware
-documentTypes:
-  Invoice:
-    titleTemplate: "{correspondent} - {invoice_number}"
-    llmRouting: cloud
-    openFields:
-      - name: invoice_number
-        kind: string
-        required: true
-        maxLength: 128
-      - name: invoice_date
-        kind: date
-        required: true
-      - name: total
-        kind: monetary
-        required: true
-        semanticCheck: true
-    selectFields: []
+# Your own names. They are the recipient of your documents, never the sender.
+owner:
+  names: []
+# Every custom field in Paperless is filled. A rule is optional and makes the result better.
+fields: {}
+  # Invoice total:
+  #   description: Gross amount to pay, including tax
+  #   documentTypes: [Invoice]
+  # Private note:
+  #   ignore: true
+# Weekly job, independent of polling. It links documents that share a number.
+documentLinks:
+  enabled: false
+  intervalDays: 7
+  fields: {}
+  # Related documents:
+  #   matchFields: [invoice_number, contract_number]
+  #   minLength: 6
+  #   maxGroupSize: 10
 polling:
   enabled: false
   intervalMs: 30000
   leaseDurationMs: 300000
-  maxAttempts: 5
   batchSize: 20
 server:
   port: 3765

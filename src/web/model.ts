@@ -1,169 +1,215 @@
-import type { Config } from "../config/index.js";
-import type { Change, Job, Proposal, Source } from "../db/store.js";
-import type { Catalog, PaperlessDocument } from "../paperless/client.js";
+import { type Change, getJob, type Job } from "../db/store.js";
+import type { LinkReport } from "../links/job.js";
+import {
+  type ArchiveDocument,
+  countHeldBack,
+  countStandings,
+  findDocuments,
+  isAutomatic,
+  lastSync,
+  type Standing,
+} from "../pipeline/archive.js";
 import type { Context } from "../pipeline/context.js";
-import { dailyPages } from "../providers/mistral.js";
-import { now, parseJson } from "../util.js";
-import type { Shell } from "./views/layout.js";
+import type { Progress } from "../pipeline/metadata.js";
+import type { OcrTimes } from "../pipeline/ocrQueue.js";
+import { parseJson } from "../util.js";
+import { isToday } from "./text.js";
 
-export interface ReviewData {
-  changes: Change[];
-  proposals: Proposal[];
-  documents: Map<number, PaperlessDocument>;
-  sources: Map<number, Source>;
-  catalog?: Catalog;
-  config: Config;
-  shell: Shell;
+export interface Shell {
+  counts: Record<Standing, number>;
+  total: number;
+  externalUrl: string;
+  configHash: string;
+  synced?: string;
+  unavailable: boolean;
+  automatic: boolean;
 }
-export const pendingChanges = (ctx: Context) =>
-  ctx.db
-    .prepare(
-      "SELECT * FROM changes WHERE status IN ('staged','failed') AND kind='document_field' ORDER BY created_at",
-    )
-    .all() as Change[];
-export const nameProposals = (ctx: Context) =>
-  ctx.db
-    .prepare(
-      "SELECT * FROM proposals WHERE status='pending' AND proposal_kind='new_entity' ORDER BY created_at",
-    )
-    .all() as Proposal[];
-export const mergeProposals = (ctx: Context) =>
-  ctx.db
-    .prepare("SELECT * FROM proposals WHERE proposal_kind='merge' ORDER BY created_at DESC")
-    .all() as Proposal[];
-export function shellData(ctx: Context): Shell {
-  const count = (sql: string) => (ctx.db.prepare(sql).get() as { n: number }).n;
+export function shellData(ctx: Context, unavailable = false): Shell {
+  const counts = countStandings(ctx);
   return {
-    configHash: ctx.configHash,
+    counts,
+    total: Object.values(counts).reduce((sum, n) => sum + n, 0),
     externalUrl:
       ctx.config.paperless.externalUrl ?? ctx.config.paperless.url.replace(/\/api\/?$/, ""),
-    counts: {
-      review: count(
-        "SELECT count(DISTINCT doc_id) n FROM changes WHERE status IN ('staged','failed') AND kind='document_field'",
-      ),
-      consolidation: count(
-        "SELECT count(*) n FROM proposals WHERE proposal_kind='merge' AND status='pending'",
-      ),
-      activity: count("SELECT count(*) n FROM jobs WHERE state IN ('failed','uncertain')"),
-    },
+    configHash: ctx.configHash,
+    synced: lastSync(ctx),
+    unavailable,
+    automatic: isAutomatic(ctx),
   };
 }
-export async function reviewData(ctx: Context, remote = true): Promise<ReviewData> {
-  const pending = pendingChanges(ctx);
-  const ids = [...new Set(pending.flatMap((c) => (c.doc_id === null ? [] : [c.doc_id])))];
-  const shell = shellData(ctx);
-  const documents = new Map<number, PaperlessDocument>();
-  let catalog: Catalog | undefined;
-  if (remote && ids.length) {
-    const results = await Promise.allSettled([
-      ctx.paperless.catalog(),
-      ...ids.map((id) => ctx.paperless.getDocument(id)),
-    ]);
-    const first = results[0];
-    if (first?.status === "fulfilled") catalog = first.value as Catalog;
-    for (const result of results.slice(1))
-      if (result.status === "fulfilled") {
-        const doc = result.value as PaperlessDocument;
-        documents.set(doc.id, doc);
-      }
-    if (results.some((r) => r.status === "rejected"))
-      shell.unavailable = `The archive request failed at ${now()}.`;
-  }
-  const all = ctx.db
-    .prepare(
-      "SELECT * FROM changes WHERE kind='document_field' ORDER BY created_at DESC,rowid DESC",
-    )
-    .all() as Change[];
+
+/** The five stops of the line, in their order. */
+export const steps = [
+  {
+    key: "text",
+    name: "Text",
+    service: "Mistral OCR",
+    task: "Mistral liest das Dokument.",
+  },
+  {
+    key: "choice",
+    name: "Auswahl",
+    service: "Auswahlmodell",
+    task: "Das Auswahlmodell wählt Tags und vermutet den Typ.",
+  },
+  {
+    key: "entities",
+    name: "Typ und Absender",
+    service: "Lesemodell, Prüfmodell",
+    task: "Das Lesemodell sucht den Absender. Das Prüfmodell entscheidet, ob etwas neu angelegt wird.",
+  },
+  {
+    key: "fields",
+    name: "Felder",
+    service: "Lesemodell, Prüfmodell",
+    task: "Das Lesemodell liest Titel, Datum, Beträge und Nummern. Das Prüfmodell klärt Zweifelsfälle.",
+  },
+  {
+    key: "write",
+    name: "Schreiben",
+    service: "Paperless",
+    task: "Die Werte gehen nach Paperless und werden zurückgelesen.",
+  },
+] as const;
+export type StepKey = (typeof steps)[number]["key"];
+/** All stops behind the entrance have been passed. */
+export const ARRIVED = steps.length + 1;
+
+export interface StepTime {
+  start?: string;
+  end?: string;
+}
+export interface Run {
+  doc: ArchiveDocument;
+  /** The last run through the steps after the text. */
+  job?: Job;
+  ocr?: Job;
+  progress: Progress;
+  times: Partial<Record<StepKey, StepTime>>;
+  /** 0 is the entrance, 1 to 5 are the steps, ARRIVED is behind the last one. */
+  position: number;
+  /** Start of the running step, or of the wait. */
+  since?: string;
+  /** Why it waits or is stuck, as the technical message. */
+  reason?: string;
+}
+function positionOf(standing: Standing, times: Run["times"], ocr?: Job) {
+  if (standing === "fertig") return ARRIVED;
+  if (standing === "liest") return 1;
+  const started = steps.findLastIndex(({ key }) => key !== "text" && times[key]?.start);
+  if (started > 0) return started + (times[steps[started]?.key ?? "text"]?.end ? 2 : 1);
+  if (standing === "fehler") return 1;
+  // The text has arrived, and the next step has not begun.
+  return ocr?.state === "done" && standing === "wartet" ? 2 : 0;
+}
+export function runOf(ctx: Context, doc: ArchiveDocument): Run {
+  const job = doc.metadata_job ? getJob(ctx.db, doc.metadata_job) : undefined;
+  const ocr = doc.ocr_job ? getJob(ctx.db, doc.ocr_job) : undefined;
+  const progress = parseJson<Progress>(job?.response_json ?? null, {});
+  const { asked, read } = parseJson<OcrTimes>(ocr?.response_json ?? null, {});
+  const times = { ...progress.times, text: { start: asked, end: read } };
+  const last = doc.standing === "fertig" ? ARRIVED : steps.length;
+  const position = Math.min(positionOf(doc.standing, times, ocr), last);
+  const step = steps[position - 1]?.key;
+  const waiting = doc.standing === "wartet";
+  const cause = waiting && ocr && ocr.state !== "done" ? ocr : job;
   return {
-    changes: all.filter((c) => c.doc_id !== null && ids.includes(c.doc_id)),
-    proposals: nameProposals(ctx),
-    documents,
-    sources: new Map(
-      (ctx.db.prepare("SELECT * FROM sources").all() as Source[]).map((s) => [s.doc_id, s]),
-    ),
-    catalog,
-    shell,
-    config: ctx.config,
+    doc,
+    job,
+    ocr,
+    progress,
+    times,
+    position,
+    since:
+      doc.standing === "laeuft" || doc.standing === "liest"
+        ? ((step && times[step]?.start) ?? job?.updated_at)
+        : cause?.updated_at,
+    reason: cause?.last_error ?? undefined,
   };
 }
-export function waitingIds(data: ReviewData) {
-  return new Set(
-    data.changes
-      .filter((c) => c.status === "staged" && data.proposals.some((p) => p.id === c.proposal_id))
-      .map((c) => Number(c.doc_id)),
-  );
+export const runsOf = (ctx: Context, filter: Parameters<typeof findDocuments>[1]) =>
+  findDocuments(ctx, filter).map((doc) => runOf(ctx, doc));
+/** Finished steps after the text, from the first start to the last end. */
+export function durationOf({ times }: Run) {
+  const { choice, write } = times;
+  return choice?.start && write?.end ? Date.parse(write.end) - Date.parse(choice.start) : undefined;
 }
-export function docTitle(ctx: Context, docId: number) {
-  const title = ctx.db
+
+/** What the service has written into a document: in its last run, and before. */
+export function writtenValues(ctx: Context, { doc, job }: Run) {
+  const applied = ctx.db
     .prepare(
-      "SELECT proposed_value_json FROM changes WHERE doc_id=? AND field_name='title' AND status='applied' ORDER BY applied_at DESC LIMIT 1",
+      "SELECT * FROM changes WHERE doc_id=? AND status='applied' AND json_extract(check_results_json,'$.found') IS NULL ORDER BY applied_at,rowid",
     )
-    .get(docId) as { proposed_value_json: string } | undefined;
-  return title
-    ? parseJson<string>(title.proposed_value_json, `Document ${docId}`)
-    : `Document ${docId}`;
+    .all(doc.id) as Change[];
+  const latest = [...new Map(applied.map((change) => [change.field_name, change])).values()];
+  const isNew = ({ created_at }: Change) => job !== undefined && created_at >= job.created_at;
+  return { now: latest.filter(isNew), before: latest.filter((change) => !isNew(change)) };
 }
-export interface StripData {
-  used: number;
-  limit: number;
-  queued: number;
-  review: number;
-  failed: number;
-  uncertain: number;
-  reconcile: string | null;
-  tags: Config["tags"];
+export type Written = ReturnType<typeof writtenValues>;
+
+export interface LinkRun {
+  job: Job;
+  report?: LinkReport;
 }
-export function stripData(ctx: Context): StripData {
-  const count = (sql: string) => (ctx.db.prepare(sql).get() as { n: number }).n;
-  // The provider reserves pages against the UTC date before calling Mistral.
-  const used = dailyPages(ctx.db);
-  const reconcile = ctx.db
-    .prepare("SELECT value FROM runtime_state WHERE key='last_reconcile'")
-    .get() as { value: string } | undefined;
-  return {
-    used,
-    limit: ctx.config.ocr.maxPagesPerDay,
-    queued: count(
-      "SELECT count(DISTINCT doc_id) n FROM jobs WHERE state IN ('queued','running','retry_wait')",
-    ),
-    review: shellData(ctx).counts.review,
-    failed: count("SELECT count(DISTINCT doc_id) n FROM jobs WHERE state='failed'"),
-    uncertain: count("SELECT count(*) n FROM jobs WHERE stage='ocr' AND state='uncertain'"),
-    reconcile: reconcile?.value ?? null,
-    tags: ctx.config.tags,
-  };
+export const linkRuns = (ctx: Context, limit: number): LinkRun[] =>
+  (
+    ctx.db
+      .prepare("SELECT * FROM jobs WHERE stage='links' ORDER BY created_at DESC,rowid DESC LIMIT ?")
+      .all(limit) as Job[]
+  ).map((job) => ({
+    job,
+    report: parseJson<LinkReport | undefined>(job.response_json, undefined),
+  }));
+export function finishedToday(ctx: Context) {
+  const recent = ctx.db
+    .prepare(
+      "SELECT max(updated_at) FROM jobs WHERE stage='metadata' AND state='done' AND updated_at>=? GROUP BY doc_id",
+    )
+    .pluck()
+    .all(new Date(Date.now() - 26 * 3_600_000).toISOString()) as string[];
+  return recent.filter(isToday).length;
 }
-export interface RunFilters {
-  status: string;
-  stage: string;
-  q: string;
-}
-export function filteredJobs(ctx: Context, filters: RunFilters) {
-  const clauses: string[] = [],
-    values: string[] = [];
-  if (filters.status === "action") clauses.push("state IN ('failed','uncertain')");
-  else if (filters.status === "requested")
-    clauses.push("state IN ('queued','running','retry_wait')");
-  else if (filters.status === "review")
-    clauses.push("doc_id IN (SELECT doc_id FROM changes WHERE status IN ('staged','failed'))");
-  else if (filters.status) {
-    clauses.push("state=?");
-    values.push(filters.status);
-  }
-  if (filters.stage) {
-    clauses.push("stage=?");
-    values.push(filters.stage);
-  }
-  if (filters.q) {
-    clauses.push(
-      "(CAST(doc_id AS TEXT) LIKE ? ESCAPE '\\' OR doc_id IN (SELECT doc_id FROM changes WHERE field_name='title' AND proposed_value_json LIKE ? ESCAPE '\\'))",
-    );
-    const query = `%${filters.q.replace(/[\\%_]/g, "\\$&")}%`;
-    values.push(query, query);
-  }
+/** The reason most documents wait for. */
+export function mainTrouble(ctx: Context) {
   return ctx.db
     .prepare(
-      `SELECT * FROM jobs${clauses.length ? " WHERE " + clauses.join(" AND ") : ""} ORDER BY created_at DESC,rowid DESC LIMIT 200`,
+      `SELECT last_error reason, min(created_at) since, count(*) n FROM jobs
+        WHERE state='retry_wait' AND last_error IS NOT NULL
+        AND (stage='ocr' OR stage='metadata' AND last_error<>'Waits for Mistral')
+        GROUP BY last_error ORDER BY n DESC LIMIT 1`,
     )
-    .all(...values) as Job[];
+    .get() as { reason: string; since: string; n: number } | undefined;
+}
+/** When Mistral began to fail, as far as the queue shows it. The daily page limit is no failure. */
+export const ocrTroubleSince = (ctx: Context) =>
+  ctx.db
+    .prepare(
+      "SELECT min(created_at) FROM jobs WHERE stage='ocr' AND state='retry_wait' AND last_error NOT LIKE '%budget%'",
+    )
+    .pluck()
+    .get() as string | null;
+
+export interface Overview {
+  shell: Shell;
+  /** Everything between the entrance and the archive. */
+  moving: Run[];
+  stuck: Run[];
+  recent: Run[];
+  heldBack: number;
+  today: number;
+  trouble?: ReturnType<typeof mainTrouble>;
+}
+/** More sheets than this would not fit on the line. */
+const SHOWN = 100;
+export function overviewData(ctx: Context, unavailable: boolean): Overview {
+  return {
+    shell: shellData(ctx, unavailable),
+    moving: runsOf(ctx, { standings: ["laeuft", "liest", "wartet"], limit: SHOWN }),
+    stuck: runsOf(ctx, { standings: ["fehler"], limit: SHOWN }),
+    recent: runsOf(ctx, { standings: ["fertig"], limit: 5 }),
+    heldBack: countHeldBack(ctx),
+    today: finishedToday(ctx),
+    trouble: mainTrouble(ctx),
+  };
 }

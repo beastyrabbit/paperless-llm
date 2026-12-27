@@ -11,16 +11,32 @@ const url = z.url().refine((value) => {
   );
 }, "Use an HTTP(S) URL without credentials, query, or fragment");
 const probability = z.number().min(0).max(1);
-const route = z.enum(["cloud", "local"]);
-const model = z.object({ baseUrl: url, model: z.string().min(1) }).strict();
-export const fieldSchema = z
+const thresholds = z
   .object({
-    name: z.string().min(1),
-    kind: z.enum(["string", "date", "monetary", "integer", "float", "boolean", "select"]),
-    required: z.boolean().default(false),
-    semanticCheck: z.boolean().default(false),
-    description: z.string().optional(),
-    maxLength: z.number().int().positive().optional(),
+    documentType: probability.default(0.9),
+    storagePath: probability.default(0.9),
+    tag: probability.default(0.9),
+    customField: probability.default(0.9),
+    semanticCheck: probability.default(0.9),
+  })
+  .strict();
+const route = z.enum(["cloud", "local"]);
+const model = z
+  .object({
+    baseUrl: url,
+    /** Reads the documents and searches the sender. A small model is enough. */
+    model: z.string().min(1),
+    /** Decides about new types and senders, corrections and doubtful values. */
+    checkModel: z.string().min(1).optional(),
+  })
+  .strict();
+const fieldRule = z
+  .object({
+    /** Tells the model what belongs in the field. The field name is used without it. */
+    description: z.string().min(1).optional(),
+    /** Limits the field to these document types. */
+    documentTypes: z.array(z.string().min(1)).min(1).optional(),
+    ignore: z.boolean().default(false),
   })
   .strict();
 
@@ -33,57 +49,15 @@ export const configSchema = z
         requestTimeoutMs: z.number().int().positive().default(30_000),
       })
       .strict(),
-    ocr: z
+    /** The model that chooses among existing values. It reads the documents, so nothing is assumed. */
+    decision: z
       .object({
-        enabled: z.boolean().default(false),
-        notBefore: z.iso.date(),
-        maxPagesPerDay: z.number().int().nonnegative().default(100),
-        timeoutMs: z.number().int().positive().max(600_000).default(60_000),
-        perPageTimeoutMs: z.number().int().nonnegative().max(600_000).default(15_000),
-        mistralApiBaseUrl: url.default("https://api.mistral.ai"),
-        mistralModel: z.string().default("mistral-ocr-latest"),
-        versionMode: z.enum(["in_place", "derivative"]).default("in_place"),
-        allowAutoRetryUncertain: z.boolean().default(false),
+        url,
+        model: z.string().min(1),
+        /** How sure the model must be. Starting values: `calibrate` shows how often it is right. */
+        thresholds: thresholds.prefault({}),
       })
       .strict(),
-    jev: z
-      .object({
-        apiBaseUrl: url.default("https://api.typesafe.ai/v1/systemone"),
-        model: z.string().default("jev-latest"),
-        shortlistLimit: z.number().int().min(1).max(253).default(50),
-        thresholds: z
-          .object({
-            documentType: probability.default(0.9),
-            correspondent: probability.default(0.9),
-            tag: probability.default(0.9),
-            customField: probability.default(0.9),
-            semanticCheck: probability.default(0.9),
-            consolidation: probability.default(0.98),
-          })
-          .strict()
-          .default({
-            documentType: 0.9,
-            correspondent: 0.9,
-            tag: 0.9,
-            customField: 0.9,
-            semanticCheck: 0.9,
-            consolidation: 0.98,
-          }),
-      })
-      .strict()
-      .default({
-        apiBaseUrl: "https://api.typesafe.ai/v1/systemone",
-        model: "jev-latest",
-        shortlistLimit: 50,
-        thresholds: {
-          documentType: 0.9,
-          correspondent: 0.9,
-          tag: 0.9,
-          customField: 0.9,
-          semanticCheck: 0.9,
-          consolidation: 0.98,
-        },
-      }),
     llm: z
       .object({
         defaultProvider: route.default("cloud"),
@@ -95,9 +69,12 @@ export const configSchema = z
     tags: z
       .object({
         requested: z.string().default("ai:requested"),
+        /** Set by version 1.0.0. It is only removed. */
         review: z.string().default("ai:review"),
         failed: z.string().default("ai:failed"),
         curated: z.record(z.string(), z.string()).default({}),
+        /** Tags the service never sets. */
+        ignore: z.array(z.string()).default([]),
       })
       .strict()
       .default({
@@ -105,27 +82,40 @@ export const configSchema = z
         review: "ai:review",
         failed: "ai:failed",
         curated: {},
+        ignore: [],
       }),
-    stagingMode: z.enum(["dependency_aware", "document"]).default("dependency_aware"),
-    documentTypes: z
-      .record(
-        z.string(),
-        z
-          .object({
-            titleTemplate: z.string().optional(),
-            llmRouting: z.enum(["cloud", "local", "none"]).optional(),
-            openFields: z.array(fieldSchema).default([]),
-            selectFields: z.array(z.string()).default([]),
-          })
-          .strict(),
-      )
-      .default({}),
+    /** Names of the archive owner. They are never the sender of a document. */
+    owner: z
+      .object({ names: z.array(z.string().min(1)).default([]) })
+      .strict()
+      .default({ names: [] }),
+    /** Rules for Paperless custom fields, by field name. Fields without a rule are filled too. */
+    fields: z.record(z.string(), fieldRule).default({}),
+    documentLinks: z
+      .object({
+        enabled: z.boolean().default(false),
+        intervalDays: z.number().int().min(1).max(365).default(7),
+        /** Document-link field name to the fields whose numbers connect documents. */
+        fields: z
+          .record(
+            z.string(),
+            z
+              .object({
+                matchFields: z.array(z.string().min(1)).min(1),
+                minLength: z.number().int().min(4).default(6),
+                maxGroupSize: z.number().int().min(2).max(100).default(10),
+              })
+              .strict(),
+          )
+          .default({}),
+      })
+      .strict()
+      .default({ enabled: false, intervalDays: 7, fields: {} }),
     polling: z
       .object({
         enabled: z.boolean().default(false),
         intervalMs: z.number().int().positive().default(30_000),
         leaseDurationMs: z.number().int().min(1000).default(300_000),
-        maxAttempts: z.number().int().positive().default(5),
         batchSize: z.number().int().positive().default(20),
       })
       .strict()
@@ -133,7 +123,6 @@ export const configSchema = z
         enabled: false,
         intervalMs: 30_000,
         leaseDurationMs: 300_000,
-        maxAttempts: 5,
         batchSize: 20,
       }),
     server: z
@@ -157,5 +146,4 @@ export const configSchema = z
   });
 
 export type Config = z.infer<typeof configSchema>;
-export type OpenField = z.infer<typeof fieldSchema>;
 export type Route = z.infer<typeof route>;

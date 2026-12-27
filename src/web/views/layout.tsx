@@ -1,132 +1,119 @@
 import type { Child } from "hono/jsx";
-import { Alert } from "./components.js";
+import type { Shell } from "../model.js";
+import { dateText } from "../text.js";
+import { Message } from "./components.js";
 
-export interface Shell {
-  counts: { review: number; consolidation: number; activity: number };
-  externalUrl: string;
-  configHash: string;
-  unavailable?: string;
-}
-export function Counts({ counts, oob = false }: { counts: Shell["counts"]; oob?: boolean }) {
-  return (
-    <>
-      {(["review", "consolidation", "activity"] as const).map((key) => (
-        <span
-          key={key}
-          class="tab-count"
-          id={`count-${key}`}
-          hx-swap-oob={oob ? "true" : undefined}
-        >
-          {counts[key]}
-        </span>
-      ))}
-    </>
-  );
-}
+export type Page = "uebersicht" | "ablauf" | "einstellungen";
+const tabs: [Page, string, string][] = [
+  ["uebersicht", "/", "Übersicht"],
+  ["ablauf", "/ablauf", "Ablauf"],
+  ["einstellungen", "/einstellungen", "Einstellungen"],
+];
+/** What the last action did. The code comes back in the address after a form was sent. */
+export const notices: Record<string, { title: string; text: string }> = {
+  versuch: { title: "Eingeplant", text: "Der neue Versuch startet gleich." },
+  dokument: { title: "Eingeplant", text: "Das Dokument kommt als Nächstes dran." },
+  stapel: { title: "Eingeplant", text: "Die Dokumente starten gleich." },
+  gestoppt: { title: "Angehalten", text: "Was noch nicht begonnen hatte, ist zurückgenommen." },
+  lauf: { title: "Eingeplant", text: "Die Verknüpfung startet in der nächsten Minute." },
+  an: { title: "Automatik ist an", text: "Neue Dokumente starten ab jetzt von selbst." },
+  aus: {
+    title: "Automatik ist aus",
+    text: "Ab jetzt startet nur, was du selbst startest. Begonnenes wird noch fertig.",
+  },
+};
+const unfinished = ({ counts }: Shell) =>
+  counts.laeuft + counts.liest + counts.wartet + counts.fehler;
+
 export function Layout({
   title,
   active,
-  lede,
-  summary,
   shell,
+  notice,
   children,
 }: {
   title: string;
-  active: "review" | "consolidation" | "activity" | "config";
-  lede: string;
-  summary?: Child;
+  active: Page;
   shell: Shell;
-  children: Child;
+  notice?: string;
+  children?: Child;
 }) {
+  const open = unfinished(shell);
+  const said = notice ? notices[notice] : undefined;
   return (
-    <html lang="en">
+    <html lang="de">
       <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="color-scheme" content="dark" />
         <title>{title} | Paperless Local LLM</title>
-        <meta
-          name="htmx-config"
-          content={JSON.stringify({
-            responseHandling: [
-              { code: "204", swap: false },
-              { code: "[23]..", swap: true },
-              { code: "[45]..", swap: true, error: true },
-            ],
-          })}
-        />
         <link rel="stylesheet" href="/assets/styles.css" />
         <script src="/assets/htmx.min.js" defer />
       </head>
       <body>
         <a class="skip" href="#main">
-          Skip to content
+          Zum Inhalt
         </a>
-        <div class="desk">
-          <header class="masthead">
+        <header class="top">
+          <div class="top-in">
             <a class="brand" href="/">
-              <svg class="brand-mark" viewBox="0 0 8 15" aria-hidden="true">
-                <circle cx="4" cy="3" r="2.5" fill="currentColor" />
-                <circle cx="4" cy="12" r="2.5" fill="currentColor" />
-              </svg>
-              Paperless Local LLM
+              paperless-llm
             </a>
-            <p class="masthead-state">
-              Paperless-ngx archive<a href={shell.externalUrl}>Open Paperless</a>
+            <nav aria-label="Hauptnavigation">
+              {tabs.map(([page, href, name]) => (
+                <a key={page} href={href} aria-current={page === active ? "page" : undefined}>
+                  {name}
+                  {page === "ablauf" && (
+                    <span id="open-count">
+                      {open > 0 && (
+                        <span class="badge" title={`${open} nicht fertig`}>
+                          {open}
+                        </span>
+                      )}
+                    </span>
+                  )}
+                </a>
+              ))}
+            </nav>
+            <p class="top-state" id="top-state">
+              Automatik {shell.automatic ? "an" : "aus"}
             </p>
-          </header>
-          <nav class="tabs" aria-label="Sections">
-            {(
-              [
-                ["review", "/", "Review"],
-                ["consolidation", "/consolidation", "Consolidation"],
-                ["activity", "/activity", "Activity"],
-                ["config", "/config", "Configuration"],
-              ] as const
-            ).map(([key, href, text]) => (
-              <a
-                key={key}
-                class="tab"
-                href={href}
-                aria-current={active === key ? "page" : undefined}
-              >
-                {text}
-                {key !== "config" && (
-                  <span class="tab-count" id={`count-${key}`}>
-                    {shell.counts[key]}
-                  </span>
-                )}
-              </a>
-            ))}
-          </nav>
-          <main class="sheet" id="main">
-            <header class="letterhead">
-              <div>
-                <h1>{title}</h1>
-                <p class="lede">{lede}</p>
-              </div>
-              {summary}
-            </header>
-            <div id="announce" class="vh" role="status" aria-live="polite" />
-            {shell.unavailable && (
-              <Alert page title="Paperless did not answer">
-                {shell.unavailable} Local journal entries remain available. Check Paperless before
-                trying again.
-              </Alert>
-            )}
-            {children}
-          </main>
-          <footer class="colophon">
-            <span>Paperless Local LLM {process.env.APP_VERSION ?? "0.1.0"}</span>
-            <span>
-              Configuration <code>{shell.configHash.slice(0, 12)}</code>
-            </span>
-            <a href="/privacy">Privacy</a>
-            <a href="/datenschutz">Datenschutz</a>
-            <a href="/impressum">Impressum</a>
-            <a href="/legal-notice">Legal notice</a>
-          </footer>
-        </div>
+          </div>
+        </header>
+        <main id="main">
+          {said && (
+            <Message kind="note" title={said.title}>
+              {said.text}
+            </Message>
+          )}
+          {shell.unavailable && (
+            <Message title="Paperless antwortet nicht">
+              Du siehst den Stand von {dateText(shell.synced)}. Sobald Paperless wieder da ist, geht
+              es von selbst weiter.
+            </Message>
+          )}
+          {children}
+        </main>
       </body>
     </html>
+  );
+}
+export function ErrorPage({
+  active,
+  shell,
+  message,
+}: {
+  active: Page;
+  shell: Shell;
+  message: string;
+}) {
+  const [, href, name] = tabs.find(([page]) => page === active) ?? ["", "/", "Übersicht"];
+  return (
+    <Layout title="Nicht ausgeführt" active={active} shell={shell}>
+      <h1>Das ging nicht</h1>
+      <Message title="Es hat sich nichts geändert">
+        {message} <a href={href}>Zurück zu {name}</a>
+      </Message>
+    </Layout>
   );
 }
