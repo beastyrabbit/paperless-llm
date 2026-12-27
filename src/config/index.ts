@@ -60,7 +60,8 @@ function readYaml(text: string): unknown {
     return parse(text, { logLevel: "error" });
   } catch (error) {
     const line = error instanceof YAMLParseError ? error.linePos?.[0].line : undefined;
-    throw new Error(`the configuration is not valid YAML${line ? `, see line ${line}` : ""}`);
+    const place = line ? `, see line ${line}` : "";
+    throw new Error(`the configuration is not valid YAML${place}`);
   }
 }
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
